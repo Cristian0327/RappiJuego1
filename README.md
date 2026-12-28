@@ -43,4 +43,4 @@ Escribe las claves directamente durante Play, con el celular cerrado:
 
 ## Editar
 
-Consulta [BLUEPRINTS.md](Docs/BLUEPRINTS.md). Los cambios de esta entrega son locales; no se han subido a GitHub.
+Consulta [BLUEPRINTS.md](Docs/BLUEPRINTS.md). La rama de desarrollo es [test](https://github.com/Cristian0327/RappiJuego1/tree/test). El ejecutable portátil y las partidas se mantienen fuera del repositorio.
