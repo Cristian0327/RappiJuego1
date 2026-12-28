@@ -54,16 +54,34 @@
 
 namespace
 {
-TAutoConsoleVariable<float> PromptSeconds(TEXT("BogRob.PromptSeconds"), 2.5f, TEXT("Seconds for the first robbery prompt. Later prompts use 80% and 60%."));
+TAutoConsoleVariable<float> PromptSeconds(TEXT("BogRob.PromptSeconds"), 2.5f, TEXT("Base seconds for a regular robbery prompt, before progression and step modifiers."));
+TAutoConsoleVariable<float> AmbushMinutes(TEXT("BogRob.AmbushMinutes"), 40.f,
+    TEXT("Eligible street minutes without a successful robbery before a guaranteed ambush."));
+const FName DeliveriesKey(TEXT("CompletedDeliveries"));
+const FName LessonKey(TEXT("FirstRobberyLesson"));
+const FName TimeWithoutLossKey(TEXT("RobberySecondsWithoutLoss"));
+
+TOptional<FScriptMapHelper> RobberyProgress(UObject* Delivery)
+{
+    const auto* Field = Delivery ? FindFProperty<FMapProperty>(Delivery->GetClass(), TEXT("ModelColors")) : nullptr;
+    if (!Field || !CastField<FNameProperty>(Field->KeyProp) || !CastField<FIntProperty>(Field->ValueProp)) return {};
+    return FScriptMapHelper(Field, Field->ContainerPtrToValuePtr<void>(Delivery));
+}
+
+int32 ProgressValue(FScriptMapHelper& Progress, const FName& Key)
+{
+    const auto* Value = reinterpret_cast<const int32*>(Progress.FindValueFromHash(&Key));
+    return Value ? *Value : 0;
+}
+
 const FKey Keyboard[] = {EKeys::Q, EKeys::E, EKeys::R, EKeys::F};
 const FKey Gamepad[] = {EKeys::Gamepad_FaceButton_Bottom, EKeys::Gamepad_FaceButton_Right,
     EKeys::Gamepad_FaceButton_Left, EKeys::Gamepad_FaceButton_Top};
 const TCHAR* PadLabels[] = {TEXT("A / ×"), TEXT("B / ○"),
     TEXT("X / □"), TEXT("Y / △")};
-constexpr float BikeProtectionSeconds = 5.f * 60.f;
-constexpr int32 BikeRescueCost = 50000;
+constexpr int32 BikeRescueCost = 18000;
 constexpr int32 MinimumBikeRescueFunds = 3000;
-constexpr int32 MotoRescueCost = 80000;
+constexpr int32 MotoRescueCost = 45000;
 constexpr float ApproachSeconds = 6.f;
 constexpr float ForcedDismountSeconds = 3.f;
 constexpr double MinimumChaseSpeed = 650.0;
@@ -338,7 +356,6 @@ bool IsConsoleOpen(UWorld* World)
     return Viewport && Viewport->ViewportConsole && Viewport->ViewportConsole->ConsoleActive();
 }
 
-#if !UE_BUILD_SHIPPING
 bool IsDeveloperMode(UWorld* World)
 {
     const APlayerController* Controller = World ? World->GetFirstPlayerController() : nullptr;
@@ -358,6 +375,7 @@ bool IsDeveloperMode(UWorld* World)
     return false;
 }
 
+#if !UE_BUILD_SHIPPING
 FAutoConsoleCommandWithWorldAndArgs PreviewCommand(
     TEXT("BogRobPreview"), TEXT("Preview robbery. Args: Rayas, Hornets, or Cancel. Requires ESOYAM."),
     FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
@@ -465,10 +483,30 @@ void UBogotaRobbery::ObservePickup(UObject* Delivery, bool bCheckedOut, bool bOu
         PickupCandidate = Delivery;
         PickupExpires = Now + 12.;
     }
-    if (!Delivery || !bOutside || Thief.IsValid() || GetWorld()->IsPaused() || IsConsoleOpen(GetWorld()))
+    if (!Delivery || !bOutside || Thief.IsValid() || GetWorld()->IsPaused() || IsConsoleOpen(GetWorld()) || ReadFlag(Delivery, TEXT("DeveloperMode")))
     {
         return;
     }
+    auto Progress = RobberyProgress(Delivery);
+    if (!Progress || RetainedVehicle.IsValid()) return;
+    const int32 Deliveries = ProgressValue(*Progress, DeliveriesKey);
+    if (Deliveries < 3) return;
+    const bool bNeedsLesson = !Progress->FindValueFromHash(&LessonKey);
+    const int32 Limit = FMath::CeilToInt(FMath::Clamp(AmbushMinutes.GetValueOnGameThread(), .1f, 240.f) * 60.f);
+    int32 SecondsWithoutLoss = ProgressValue(*Progress, TimeWithoutLossKey);
+    if (!bNeedsLesson && SecondsWithoutLoss < Limit)
+    {
+        TimeWithoutLossFraction += ObservedSeconds;
+        const int32 WholeSeconds = FMath::FloorToInt(TimeWithoutLossFraction);
+        if (WholeSeconds > 0)
+        {
+            TimeWithoutLossFraction -= WholeSeconds;
+            SecondsWithoutLoss += WholeSeconds;
+            Progress->AddPair(&TimeWithoutLossKey, &SecondsWithoutLoss);
+        }
+    }
+    const bool bAmbush = !bNeedsLesson && SecondsWithoutLoss >= Limit;
+    if (Now < NextEncounterTime) return;
     const bool bPickup = PickupCandidate.Get() == Delivery && Now <= PickupExpires;
     if (bPickup)
     {
@@ -476,7 +514,8 @@ void UBogotaRobbery::ObservePickup(UObject* Delivery, bool bCheckedOut, bool bOu
     }
 
     const FIntProperty* Balance = FindFProperty<FIntProperty>(Delivery->GetClass(), TEXT("Balance"));
-    const bool bCashEligible = Balance && CalculateBalanceLoss(Balance->GetPropertyValue_InContainer(Delivery)) > 0;
+    const int32 Cash = Balance ? Balance->GetPropertyValue_InContainer(Delivery) : 0;
+    const bool bCashEligible = bAmbush ? Cash > 0 : CalculateBalanceLoss(Cash) > 0;
     APlayerController* Controller = GetWorld()->GetFirstPlayerController();
     APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
     if (!Pawn)
@@ -487,43 +526,49 @@ void UBogotaRobbery::ObservePickup(UObject* Delivery, bool bCheckedOut, bool bOu
     const AActor* Vehicle = bRiding ? PlayerTwoWheeler(Pawn) : ParkedTwoWheeler(Pawn);
     const bool bVehicleEligible = Vehicle && CanStealVehicle(Delivery) && !RetainedVehicle.IsValid() && (bRiding ||
         FVector::DistSquared2D(Vehicle->GetActorLocation(), Pawn->GetActorLocation()) <= FMath::Square(420.0));
-    if ((bRiding || !bCashEligible) && !bVehicleEligible)
-    {
-        return;
-    }
-    if (bPickup && ProtectedPickups > 0)
+    const auto* VehicleType = FindFProperty<FByteProperty>(Delivery->GetClass(), TEXT("Vehicle"));
+    const bool bBike = VehicleType && VehicleType->GetPropertyValue_InContainer(Delivery) == 0;
+    if (bNeedsLesson ? !bVehicleEligible || !bBike : !bCashEligible && !bVehicleEligible) return;
+    if (!bAmbush && bPickup && ProtectedPickups > 0)
     {
         --ProtectedPickups;
         return;
     }
-    const double PickupChance = Hour < 6. ? .16 : Hour < 12. ? .045 : Hour < 19. ? .07 : .12;
-    const double StreetChancePerMinute = Hour < 6. ? .36 : Hour < 12. ? .16 : Hour < 19. ? .22 : .29;
-    // Convert the per-minute risk to the elapsed eligible gameplay time.
+    const double PickupChance = Hour < 6. ? .045 : Hour < 19. ? .02 : .035;
+    const double StreetChancePerMinute = Hour < 6. ? .075 : Hour < 19. ? .035 : .06;
     const double Chance = bPickup ? PickupChance
         : 1. - FMath::Pow(1. - StreetChancePerMinute, ObservedSeconds / 60.);
-    if (FMath::FRand() >= Chance)
-    {
-        return;
-    }
-    const bool bRayas = !bRiding && bCashEligible && (!bVehicleEligible || FMath::FRand() < .60f);
+    if (!bNeedsLesson && !bAmbush && FMath::FRand() >= Chance) return;
+    const bool bRayas = !bNeedsLesson && bCashEligible && (bAmbush || !bVehicleEligible || FMath::FRand() < .92f);
+    if (bAmbush) NextEncounterTime = Now + 2.;
     if (StartEncounter(bRayas))
     {
-        EncounterDelivery = Delivery;
+        bForcedAmbush = bAmbush;
+        if (bAmbush) Show(TEXT("EMBOSCADA\nTe cerraron el paso."));
         ProtectedPickups = 2;
-        UE_LOG(LogTemp, Display, TEXT("Robbery: automatic encounter %s (%.1f active seconds)"),
-            bRayas ? TEXT("Abelardo") : TEXT("Nero"), ActivePlaySeconds);
+        NextEncounterTime = Now + (bNeedsLesson ? 30. : 240.);
+        UE_LOG(LogTemp, Display, TEXT("Robbery: %s %s, difficulty %d, %d street seconds without loss"),
+            bAmbush ? TEXT("ambush") : TEXT("automatic encounter"), bRayas ? TEXT("Abelardo") : TEXT("Nero"),
+            Difficulty, SecondsWithoutLoss);
     }
 }
 
 bool UBogotaRobbery::StartEncounter(bool bRayas)
 {
     APlayerController* Controller = GetWorld()->GetFirstPlayerController();
-    if (Thief.IsValid() || (!bRayas && !CanStealVehicle(FindDeliveryCore(Controller ? Controller->GetPawn() : nullptr))) ||
+    auto* Delivery = FindDeliveryCore(Controller ? Controller->GetPawn() : nullptr);
+    if (Thief.IsValid() || (!bRayas && !CanStealVehicle(Delivery)) ||
         !SpawnEncounter(bRayas))
     {
         return false;
     }
     bGameplayEncounter = true;
+    EncounterDelivery = Delivery;
+    if (auto Progress = RobberyProgress(Delivery))
+    {
+        const int32 Deliveries = ProgressValue(*Progress, DeliveriesKey);
+        Difficulty = Deliveries >= 25 ? 2 : Deliveries >= 10 ? 1 : 0;
+    }
     return true;
 }
 
@@ -544,10 +589,6 @@ bool UBogotaRobbery::SpawnEncounter(bool bRayas)
         return false;
     }
 
-    if (bRayas && ReadFlag(Pawn, TEXT("Riding")))
-    {
-        return false;
-    }
     const TCHAR* CharacterName = bRayas ? TEXT("Rayas") : TEXT("Hornets");
     const TCHAR* MeshPath = bRayas
         ? TEXT("/Game/Robbery/Rayas/SK_Rayas.SK_Rayas")
@@ -612,6 +653,8 @@ bool UBogotaRobbery::SpawnEncounter(bool bRayas)
     UE_LOG(LogTemp, Display, TEXT("Robbery %s: spawned at %s, mesh height %.1f cm"),
         CharacterName, *Origin.ToCompactString(), Height);
     bRayasEncounter = bRayas;
+    bFirstRobberyLesson = bForcedAmbush = false;
+    Difficulty = 0;
     Thief = Actor;
     Player = Pawn;
     Phase = EPhase::Approach;
@@ -733,23 +776,29 @@ bool UBogotaRobbery::BeginFirstRobberyLesson(APlayerController& Controller)
 {
     if (!bGameplayEncounter || IsDeveloperMode(GetWorld())) return false;
     auto* Core = FindDeliveryCore(Controller.GetPawn());
-    const auto* Field = Core ? FindFProperty<FMapProperty>(Core->GetClass(), TEXT("ModelColors")) : nullptr;
-    if (!Field || !CastField<FNameProperty>(Field->KeyProp) || !CastField<FIntProperty>(Field->ValueProp)) return false;
-    FScriptMapHelper Progress(Field, Field->ContainerPtrToValuePtr<void>(Core));
-    const FName Key(TEXT("FirstRobberyLesson"));
-    if (Progress.FindValueFromHash(&Key)) return false;
+    auto Progress = RobberyProgress(Core);
+    if (!Progress || Progress->FindValueFromHash(&LessonKey)) return false;
     const int32 Seen = 1;
-    Progress.AddPair(&Key, &Seen);
+    Progress->AddPair(&LessonKey, &Seen);
     SaveRescueBalance(*Core);
     return true;
 }
 
+int32 UBogotaRobbery::PromptCount() const
+{
+    return bFirstRobberyLesson ? 3 : 3 + Difficulty;
+}
+
 void UBogotaRobbery::AdvancePrompt()
 {
-    const int32 Offset = FMath::RandRange(1, 3);
-    Prompt = Prompt == INDEX_NONE ? FMath::RandRange(0, 3) : (Prompt + Offset) % 4;
-    TimeLeft = bFirstRobberyLesson ? 7.f : FMath::Clamp(PromptSeconds.GetValueOnGameThread(), 1.25f, 5.f)
-        * (1.f - .20f * FMath::Clamp(Step, 0, 2));
+    const int32 Count = UE_ARRAY_COUNT(Keyboard);
+    if (Prompt == INDEX_NONE)
+        Prompt = FMath::RandHelper(Count);
+    else
+        Prompt = (Prompt + FMath::RandRange(!bFirstRobberyLesson && Difficulty > 0 ? 0 : 1, Count - 1)) % Count;
+    const float Base = FMath::Clamp(PromptSeconds.GetValueOnGameThread(), 1.25f, 5.f);
+    TimeLeft = bFirstRobberyLesson ? 7.f
+        : FMath::Max(.85f, Base * (1.f - .15f * Difficulty) * (1.f - .15f * Step));
 }
 
 void UBogotaRobbery::FinishPrompt(bool bEscaped)
@@ -784,19 +833,22 @@ void UBogotaRobbery::FinishPrompt(bool bEscaped)
         if (UObject* Delivery = EncounterDelivery.Get(); Delivery && !bEscaped && bRayasEncounter)
         {
             const FIntProperty* Balance = FindFProperty<FIntProperty>(Delivery->GetClass(), TEXT("Balance"));
-            UFunction* Save = Delivery->FindFunction(TEXT("SaveProfile"));
-            const FBoolProperty* Saved = Save ? CastField<FBoolProperty>(Save->GetReturnProperty()) : nullptr;
-            if (Balance && Saved && Save->NumParms == 1)
+            if (Balance)
             {
                 const int32 Before = Balance->GetPropertyValue_InContainer(Delivery);
-                const int32 Loss = CalculateBalanceLoss(Before);
+                const int32 Loss = bForcedAmbush && Before > 0
+                    ? static_cast<int32>(FMath::Clamp<int64>(int64(Before) * 15 / 100, 1, 12000))
+                    : CalculateBalanceLoss(Before);
                 if (Loss > 0)
                 {
                     Balance->SetPropertyValue_InContainer(Delivery, Before - Loss);
-                    FStructOnScope Params(Save);
-                    Delivery->ProcessEvent(Save, Params.GetStructMemory());
-                    if (Saved->GetPropertyValue_InContainer(Params.GetStructMemory()))
+                    auto Progress = RobberyProgress(Delivery);
+                    const int32 PreviousSeconds = Progress ? ProgressValue(*Progress, TimeWithoutLossKey) : 0;
+                    const int32 Zero = 0;
+                    if (Progress) Progress->AddPair(&TimeWithoutLossKey, &Zero);
+                    if (SaveRescueBalance(*Delivery))
                     {
+                        TimeWithoutLossFraction = 0.;
                         if (FTextProperty* Status = FindFProperty<FTextProperty>(Delivery->GetClass(), TEXT("StatusMessage")))
                         {
                             Status->SetPropertyValue_InContainer(Delivery, FText::FromString(
@@ -808,6 +860,7 @@ void UBogotaRobbery::FinishPrompt(bool bEscaped)
                     else
                     {
                         Balance->SetPropertyValue_InContainer(Delivery, Before);
+                        if (Progress) Progress->AddPair(&TimeWithoutLossKey, &PreviousSeconds);
                     }
                 }
             }
@@ -873,13 +926,7 @@ bool UBogotaRobbery::CanStealVehicle(const UObject* Delivery) const
     {
         return false;
     }
-    if (Type->GetPropertyValue_InContainer(Delivery) == 1)
-    {
-        return true;
-    }
-    const FIntProperty* Balance = FindFProperty<FIntProperty>(Delivery->GetClass(), TEXT("Balance"));
-    return ActivePlaySeconds >= BikeProtectionSeconds && Balance &&
-        Balance->GetPropertyValue_InContainer(Delivery) >= MinimumBikeRescueFunds;
+    return Type->GetPropertyValue_InContainer(Delivery) <= 1;
 }
 
 void UBogotaRobbery::PlanEscape(APlayerController& Controller, const FVector& Start, const FCollisionQueryParams& Params)
@@ -1110,7 +1157,7 @@ bool UBogotaRobbery::TrackGrabPosition(float DeltaTime)
     return bAtPlayer;
 }
 
-void UBogotaRobbery::ObserveStreet(float DeltaTime)
+void UBogotaRobbery::ObserveStreet()
 {
     UWorld* World = GetWorld();
     if (World->IsPaused() || IsConsoleOpen(World)) return;
@@ -1123,6 +1170,7 @@ void UBogotaRobbery::ObserveStreet(float DeltaTime)
     if (!State) return;
     const int32 Current = State->GetPropertyValue_InContainer(Delivery);
     const bool bCheckedOut = ObservedDelivery.Get() == Delivery && ObservedOrderState == 2 && Current == 3;
+    if (ObservedDelivery.Get() != Delivery) TimeWithoutLossFraction = 0.;
     ObservedDelivery = Delivery;
     ObservedOrderState = Current;
 
@@ -1139,7 +1187,6 @@ void UBogotaRobbery::ObserveStreet(float DeltaTime)
         ? HourField->GetFloatingPointPropertyValue(HourField->ContainerPtrToValuePtr<void>(Clock)) : 12.;
     const auto* Shop = FindFProperty<FObjectPropertyBase>(Delivery->GetClass(), TEXT("InsideStore"));
     const bool bPhoneOpen = ReadFlag(Delivery, TEXT("PhoneOpen"));
-    if (!bPhoneOpen) ActivePlaySeconds += DeltaTime;
     ObservePickup(Delivery, bCheckedOut, !bPhoneOpen &&
         (!Shop || !IsValid(Shop->GetObjectPropertyValue_InContainer(Delivery))), Hour);
 }
@@ -1147,7 +1194,7 @@ void UBogotaRobbery::ObserveStreet(float DeltaTime)
 void UBogotaRobbery::Tick(float DeltaTime)
 {
     UpdateRescuePanel();
-    ObserveStreet(DeltaTime);
+    ObserveStreet();
 #if !UE_BUILD_SHIPPING
     if (!Thief.IsValid())
     {
@@ -1221,7 +1268,7 @@ void UBogotaRobbery::Tick(float DeltaTime)
     if (Phase == EPhase::Approach)
     {
         const bool bAtPlayer = TrackGrabPosition(DeltaTime);
-        if (!bAtPlayer && TimeLeft <= 0.f)
+        if (!bForcedAmbush && !bAtPlayer && TimeLeft <= 0.f)
         {
             FinishPrompt(true);
             return;
@@ -1232,7 +1279,7 @@ void UBogotaRobbery::Tick(float DeltaTime)
             FootstepTime = .25f;
             UBogotaAudioLibrary::PlayRobberyFootstep(*Thief.Get());
         }
-        if (bAtPlayer)
+        if (bAtPlayer || (bForcedAmbush && TimeLeft <= 0.f))
         {
             LockMovement(*Controller);
             Phase = EPhase::Prompt;
@@ -1241,6 +1288,13 @@ void UBogotaRobbery::Tick(float DeltaTime)
             PlayClip(TEXT("Prompt"), true);
             Thief->GetSkeletalMeshComponent()->SetPlayRate(1.f);
             PlayRobberySound(*Thief.Get());
+            if (bForcedAmbush)
+            {
+                Phase = EPhase::Ambush;
+                TimeLeft = 1.4f;
+                Show(TEXT("EMBOSCADA\nNo hay por dónde escapar."));
+                return;
+            }
             bFirstRobberyLesson = BeginFirstRobberyLesson(*Controller);
             if (bFirstRobberyLesson)
             {
@@ -1248,8 +1302,12 @@ void UBogotaRobbery::Tick(float DeltaTime)
                 FRotator ViewRotation = Controller->GetControlRotation();
                 ViewRotation.Yaw = Player->GetActorRotation().Yaw + 90.f;
                 Controller->SetControlRotation(ViewRotation);
+                Phase = EPhase::Lesson;
+                TimeLeft = 5.f;
+                Thief->GetSkeletalMeshComponent()->SetPlayRate(0.f);
+                Show(TEXT("VALERIA · ROBO\nPulsa cada tecla que salga.\nAcierta tres para zafarte."));
             }
-            AdvancePrompt();
+            else AdvancePrompt();
         }
         return;
     }
@@ -1262,6 +1320,19 @@ void UBogotaRobbery::Tick(float DeltaTime)
             return;
         }
         TickVehicleEscape(DeltaTime);
+        return;
+    }
+    if (Phase == EPhase::Ambush)
+    {
+        if (TimeLeft <= 0.f) FinishPrompt(false);
+        return;
+    }
+    if (Phase == EPhase::Lesson)
+    {
+        if (TimeLeft > 0.f) return;
+        Phase = EPhase::Prompt;
+        Thief->GetSkeletalMeshComponent()->SetPlayRate(1.f);
+        AdvancePrompt();
         return;
     }
     if (Phase == EPhase::Retreat)
@@ -1308,14 +1379,14 @@ void UBogotaRobbery::Tick(float DeltaTime)
         {
             if (Index == Prompt)
             {
-                if (++Step == 3)
+                if (++Step >= PromptCount())
                 {
                     FinishPrompt(true);
                     return;
                 }
                 AdvancePrompt();
             }
-            else if (++Errors == 2)
+            else if (++Errors >= (!bFirstRobberyLesson && Difficulty == 2 ? 1 : 2))
             {
                 FinishPrompt(false);
                 return;
@@ -1331,11 +1402,11 @@ void UBogotaRobbery::Tick(float DeltaTime)
     const TCHAR* Lesson = bFirstRobberyLesson ? TEXT("\nPulsa las tres teclas a tiempo\npara impedir el robo.") : TEXT("");
     if (ShowPromptIcon(Controller))
     {
-        Show(FString::Printf(TEXT("ZÁFATE   %d / 3    %.1f s%s"), Step + 1, TimeLeft, Lesson));
+        Show(FString::Printf(TEXT("ZÁFATE   %d / %d    %.1f s%s"), Step + 1, PromptCount(), TimeLeft, Lesson));
         return;
     }
-    Show(FString::Printf(TEXT("ZÁFATE   %d / 3\nPulsa %s\nMando: %s    %.1f s%s"),
-        Step + 1, *Keyboard[Prompt].GetFName().ToString(), PadLabels[Prompt], TimeLeft, Lesson));
+    Show(FString::Printf(TEXT("ZÁFATE   %d / %d\nPulsa %s\nMando: %s    %.1f s%s"),
+        Step + 1, PromptCount(), *Keyboard[Prompt].GetFName().ToString(), PadLabels[Prompt], TimeLeft, Lesson));
 }
 
 void UBogotaRobbery::LockMovement(APlayerController& Controller)
@@ -1517,7 +1588,8 @@ bool UBogotaRobbery::BeginVehicleEscape()
     bVehicleHadCollision = Vehicle->GetActorEnableCollision();
     const auto* Balance = FindFProperty<FIntProperty>(Delivery->GetClass(), TEXT("Balance"));
     const int32 Funds = Balance ? Balance->GetPropertyValue_InContainer(Delivery) : BikeRescueCost;
-    RescueCost = bMoto ? MotoRescueCost
+    bRescueLesson = bFirstRobberyLesson && !bMoto && bGameplayEncounter;
+    RescueCost = bRescueLesson ? 0 : bMoto ? MotoRescueCost
         : bGameplayEncounter ? FMath::Clamp(Funds, MinimumBikeRescueFunds, BikeRescueCost) : BikeRescueCost;
     bRescuePaid = false;
     RescueStatus = FText::GetEmpty();
@@ -1644,6 +1716,13 @@ void UBogotaRobbery::TickVehicleEscape(float DeltaTime)
         Vehicle->SetActorHiddenInGame(true);
         // Keep the existing actor and its equipment out of mounting range until release.
         Vehicle->SetActorLocation(RescuePoint + FVector(100000, 100000, -10000));
+        if (UObject* Delivery = RescueDelivery.Get(); Delivery && !ReadFlag(Delivery, TEXT("DeveloperMode")))
+            if (auto Progress = RobberyProgress(Delivery))
+            {
+                const int32 Zero = 0;
+                Progress->AddPair(&TimeWithoutLossKey, &Zero);
+                TimeWithoutLossFraction = 0.;
+            }
         Phase = EPhase::Retreat;
         CancelPreview();
     }
@@ -1652,7 +1731,17 @@ void UBogotaRobbery::TickVehicleEscape(float DeltaTime)
 
 bool UBogotaRobbery::IsRobberyPromptActive() const
 {
-    return Thief.IsValid() && Phase == EPhase::Prompt;
+    return Thief.IsValid() && (Phase == EPhase::Prompt || Phase == EPhase::Lesson || Phase == EPhase::Ambush);
+}
+
+bool UBogotaRobbery::IsServiceRescuePending() const
+{
+    return RetainedVehicle.IsValid() && RescueDelivery.IsValid() && !Thief.IsValid() && !bRescuePaid;
+}
+
+bool UBogotaRobbery::IsRescueLessonActive() const
+{
+    return RetainedVehicle.IsValid() && !Thief.IsValid() && bRescueLesson;
 }
 
 int32 UBogotaRobbery::ServiceRescueQuote() const

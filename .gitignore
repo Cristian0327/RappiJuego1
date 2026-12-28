@@ -31,3 +31,12 @@ Thumbs.db
 /Continuacion/Trabajo/map_adaptation_v2/current_building_sections.json
 /Continuacion/Trabajo/new_map_audit/expanded_wall_quads.npy
 /Continuacion/Trabajo/new_map_audit/wall_polygons.npy
+
+# Unreal build products inside plugins and local test caches
+**/Intermediate/
+**/DerivedDataCache/
+**/__pycache__/
+*.pyc
+/Binaries/
+/Plugins/Bogota*/Binaries/
+/Plugins/FMODStudio/Binaries/Win64/UnrealEditor*

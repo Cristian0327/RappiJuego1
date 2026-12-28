@@ -1,10 +1,10 @@
-> Entrega actual: 26 de octubre de 2026. Leer [el estado vigente para el PC principal](Continuacion/CONTINUAR_PC_PRINCIPAL_2026-10-26.md). Los informes antiguos son históricos; el tráfico y los 60 FPS siguen pendientes.
+# Bogotá Voxel · Ciudad 32 en pruebas
 
-# Bogotá Voxel — proyecto editable de Unreal
+Proyecto editable para Windows x64 y Unreal Engine 5.8. Abre BogotaVoxel.uproject desde el directorio donde clonaste este repositorio. El proyecto admite rutas distintas y no requiere una carpeta de escritorio concreta.
 
-Abre **BogotaVoxel.uproject** con Unreal Engine **5.8 para Windows de 64 bits** y pulsa **Play**. El mapa inicial es `/Game/Maps/MapaCompleto_Integration`.
+Los plugins de la ciudad, el teléfono y el juego contienen C++. Instala las herramientas de desarrollo de juegos con C++ de Visual Studio 2022 y el SDK de Windows para reconstruir módulos con Unreal. El mapa de pruebas es /Game/Maps/Bogota_Repartos20. El mapa para abrir en el editor está configurado en Config/DefaultEngine.ini.
 
-La lógica del proyecto funciona con Blueprints y componentes de Unreal. No requiere compilar módulos C++ ni instalar Visual Studio. Unreal prepara sus cachés y shaders al abrirlo por primera vez.
+En TransMilenio, camina hacia la puerta abierta y usa E o el botón inferior del mando para bajar en la parada que elijas. Los cambios de Ciudad 32 están en prueba manual. Consulta [los contratos de simulación](Docs/ContratosCiudad.md). Los informes de octubre son históricos.
 
 ## Carpetas
 

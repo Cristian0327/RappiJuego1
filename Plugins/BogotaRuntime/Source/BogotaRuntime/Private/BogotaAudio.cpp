@@ -1,5 +1,6 @@
 #include "BogotaRobbery.h"
 #include "BogotaAudio.h"
+#include "Animation/AnimSequence.h"
 #include "Algo/RandomShuffle.h"
 #include "BogotaLaneLibrary.h"
 #include "BogotaTwoWheelHandling.h"
@@ -257,12 +258,19 @@ void PlayFootstep(UWorld& World, const UCharacterMovementComponent& Movement, bo
     UE_LOG(LogBogotaAudio, Verbose, TEXT("Footstep %s: %s"), Pedestrian ? TEXT("pedestrian") : TEXT("player"), *ClipName);
 }
 
+bool IsStreetSpeaker(const USkeletalMeshComponent* Mesh)
+{
+    return Mesh && Cast<ACharacter>(Mesh->GetOwner()) &&
+        Mesh->GetOwner()->GetClass()->GetFName() != TEXT("BP_DeliveryRecipient_C");
+}
+
 bool FemaleVoice(const USkeletalMeshComponent* Mesh)
 {
     const USkeletalMesh* Model = Mesh ? Mesh->GetSkeletalMeshAsset() : nullptr;
     if (!Model) return false;
     const FName Name = Model->GetFName();
-    if (Name == TEXT("SK_CustomerOffice") || Name == TEXT("SK_Cashier") ||
+    if (Name.ToString().StartsWith(TEXT("SK_PoliceOfficerFemale")) ||
+        Name == TEXT("SK_CustomerOffice") || Name == TEXT("SK_Cashier") ||
         Name == TEXT("SK_Pharmacist") || Name == TEXT("SK_Florist"))
         return true;
     const FString ModelName = Name.ToString();
@@ -277,14 +285,21 @@ bool FemaleVoice(const USkeletalMeshComponent* Mesh)
 }
 
 float Voice(UWorld& World, const USkeletalMeshComponent* Mesh, FVector Position, int32 Reaction,
-    float Volume = .69f, float Range = 1150.f, float Pitch = 1.f)
+    float Volume = .69f, float Range = 1150.f, float Pitch = 1.f, bool bStreetOrRecipient = false)
 {
     static const TCHAR* Clips[2][3] = {
         {TEXT("Male_bad_Mono"), TEXT("Male_neutral_Mono"), TEXT("Male_good_Mono")},
         {TEXT("Fem_bad_Mono"), TEXT("Fem_neutral_Mono"), TEXT("Fem_good_Mono")}
     };
     if (Reaction < 0 || Reaction > 2) return 0.f;
-    USoundWave* Sound = LoadClip(TEXT("NPC"), Clips[FemaleVoice(Mesh)][Reaction]);
+    const bool bFemale = FemaleVoice(Mesh);
+    USoundWave* Sound = nullptr;
+    if (bFemale && bStreetOrRecipient)
+    {
+        const FString Name = FString::Printf(TEXT("FemaleStreet_%02d"), FMath::RandRange(1, 7));
+        Sound = LoadClip(TEXT("NPC"), *Name);
+    }
+    if (!Sound) Sound = LoadClip(TEXT("NPC"), Clips[bFemale][Reaction]);
     if (SpatialSound(World, Sound, Position + FVector(0., 0., 115.), Volume, Range, nullptr, 0.f, Pitch,
         Volume >= .65f ? 3.f : 1.f))
     {
@@ -321,7 +336,8 @@ void UBogotaAudioLibrary::PlayReaction(AActor* Speaker, int32 Reaction)
     if (!IsValid(Speaker) || Speaker->GetNetMode() == NM_DedicatedServer) return;
     if (UWorld* World = Speaker->GetWorld())
         Voice(*World, Cast<USkeletalMeshComponent>(ObjectField(Speaker, TEXT("VoxelMesh"))),
-            Speaker->GetActorLocation(), Reaction);
+            Speaker->GetActorLocation(), Reaction, .69f, 1150.f, 1.f,
+            Speaker->GetClass()->GetFName() == TEXT("BP_DeliveryRecipient_C"));
 }
 
 void UBogotaAudioLibrary::PlayRobberyFootstep(AActor& Walker)
@@ -716,7 +732,7 @@ void UBogotaAudioSubsystem::UpdateConversation(UWorld& World, const FVector& Lis
             const float Mood = FMath::FRand();
             const int32 Reaction = Mood < .20f ? 0 : Mood < .52f ? 1 : 2;
             const float Duration = Voice(World, Reply, Reply->GetComponentLocation(), Reaction, .56f, 1550.f,
-                FMath::FRandRange(.96f, 1.04f));
+                FMath::FRandRange(.96f, 1.04f), !LastShop.IsValid() && IsStreetSpeaker(Reply));
             NextConversation = Now + Duration + FMath::FRandRange(2.f, 4.5f);
         }
         ConversationReply.Reset();
@@ -771,12 +787,42 @@ void UBogotaAudioSubsystem::UpdateConversation(UWorld& World, const FVector& Lis
         {
             if (Other == Speaker || FVector::DistSquared(Position, Other->GetComponentLocation()) > FMath::Square(850.))
                 continue;
+            const bool LocalPair = Speaker->GetOwner() && Other->GetOwner() &&
+                Speaker->GetOwner()->ActorHasTag(TEXT("BogotaLocalWalker")) &&
+                Other->GetOwner()->ActorHasTag(TEXT("BogotaLocalWalker"));
+            if (LocalPair)
+            {
+                const double Separation = FVector::DistXY(Position, Other->GetComponentLocation());
+                if (Separation < 90. || Separation > 370.) continue;
+                FCollisionQueryParams Params(SCENE_QUERY_STAT(BogotaConversation), false, Speaker->GetOwner());
+                Params.AddIgnoredActor(Other->GetOwner());
+                const FVector Height(0., 0., 125.);
+                if (World.LineTraceTestByChannel(Position + Height, Other->GetComponentLocation() + Height,
+                    ECC_Visibility, Params)) continue;
+            }
             const float Duration = Voice(World, Speaker, Position, 1, .58f, 1550.f,
-                FMath::FRandRange(.96f, 1.04f));
+                FMath::FRandRange(.96f, 1.04f), !LastShop.IsValid() && IsStreetSpeaker(Speaker));
             if (Duration <= 0.f) return;
             ConversationReply = Other;
             ReplyTime = Now + Duration + FMath::FRandRange(.35f, .75f);
             NextConversation = ReplyTime + 3.f;
+            if (LocalPair)
+            {
+                // Only local walkers can pause here. Crossing pedestrians must keep clearing the road.
+                for (AActor* Walker : {Speaker->GetOwner(), Other->GetOwner()})
+                {
+                    AActor* Partner = Walker == Speaker->GetOwner() ? Other->GetOwner() : Speaker->GetOwner();
+                    Walker->Tags.AddUnique(TEXT("BogotaTalking"));
+                    Walker->SetActorRotation((Partner->GetActorLocation() - Walker->GetActorLocation()).GetSafeNormal2D().Rotation());
+                    FTimerHandle Handle;
+                    World.GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(Walker, [Walker]()
+                    {
+                        Walker->Tags.Remove(TEXT("BogotaTalking"));
+                    }), NextConversation - Now, false);
+                }
+                UE_LOG(LogBogotaAudio, Display, TEXT("Neighborhood conversation pair=%s,%s"),
+                    *Speaker->GetOwner()->GetName(), *Other->GetOwner()->GetName());
+            }
             UE_LOG(LogBogotaAudio, Display, TEXT("NPC conversation started"));
             return;
         }
@@ -1069,8 +1115,9 @@ void UBogotaAudioSubsystem::UpdateDelivery(UWorld& World, UObject* Delivery, con
             ? OrderField->ContainerPtrToValuePtr<FGuid>(Recipient) : nullptr;
         if (Order && Order->IsValid() && (StyledRecipient.Get() != Recipient || StyledOrder != *Order))
         {
-            static const FName Roles[] = {TEXT("CustomerOffice"), TEXT("CustomerStudent"),
-                TEXT("CustomerOffice"), TEXT("CustomerNeighbor")};
+            static const FName Roles[] = {TEXT("CustomerOffice"), TEXT("CustomerStudent"), TEXT("Citizen07"),
+                TEXT("PoliceOfficerFemale01"), TEXT("CustomerNeighbor"), TEXT("Citizen06"), TEXT("Citizen32"),
+                TEXT("PoliceOfficerMale02"), TEXT("Citizen39"), TEXT("CustomerOffice"), TEXT("Citizen10")};
             FName* Existing = RecipientRoles.Find(*Order);
             const FName Role = Existing ? *Existing : Roles[NextRecipient++ % UE_ARRAY_COUNT(Roles)];
             if (!Existing) RecipientRoles.Add(*Order, Role);
@@ -1079,8 +1126,26 @@ void UBogotaAudioSubsystem::UpdateDelivery(UWorld& World, UObject* Delivery, con
                 if (const auto* RoleParam = FindFProperty<FNameProperty>(Initialize, TEXT("AppearanceRole")))
                 {
                     FStructOnScope Params(Initialize);
-                    RoleParam->SetPropertyValue_InContainer(Params.GetStructMemory(), Role);
+                    const FString Model = Role.ToString();
+                    const bool bCitizen = Model.StartsWith(TEXT("Citizen"));
+                    const bool bPolice = Model.StartsWith(TEXT("PoliceOfficer"));
+                    RoleParam->SetPropertyValue_InContainer(Params.GetStructMemory(),
+                        bCitizen || bPolice ? FName(TEXT("CustomerNeighbor")) : Role);
                     Recipient->ProcessEvent(Initialize, Params.GetStructMemory());
+                    if (bCitizen || bPolice)
+                    {
+                        const FString Path = FString::Printf(TEXT("%s/SK_%s.SK_%s"),
+                            bCitizen ? TEXT("/Game/Crowd") : TEXT("/Game/Traffic/Services"), *Model, *Model);
+                        auto* Component = Cast<USkeletalMeshComponent>(ObjectField(Recipient, TEXT("VoxelMesh")));
+                        if (auto* Mesh = LoadObject<USkeletalMesh>(nullptr, *Path); Component && Mesh)
+                        {
+                            Component->EmptyOverrideMaterials();
+                            Component->SetSkeletalMesh(Mesh);
+                            if (auto* Idle = LoadObject<UAnimSequence>(nullptr, TEXT("/Game/Crowd/AN_CrowdIdle.AN_CrowdIdle"));
+                                Idle && Idle->GetSkeleton() == Mesh->GetSkeleton())
+                                Component->PlayAnimation(Idle, true);
+                        }
+                    }
                     StyledRecipient = Recipient;
                     StyledOrder = *Order;
                     GreetedRecipient.Reset();

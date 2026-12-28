@@ -1,3 +1,6 @@
+#include "Kismet/KismetRenderingLibrary.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "SonyGamepad.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -14,6 +17,7 @@
 #include "Misc/ConfigCacheIni.h"
 #include "FMODStudioModule.h"
 #include "fmod_studio.hpp"
+#include "fmod.hpp"
 #include "GameFramework/GameUserSettings.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/WidgetComponent.h"
@@ -70,6 +74,7 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Styling/CoreStyle.h"
+#include "Styling/SlateTypes.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "ImageUtils.h"
@@ -104,15 +109,22 @@ private:
 class FPhonePreview final : public IInputProcessor
 {
 public:
+    ~FPhonePreview() override { StopRumbafy(); }
+
+#if !UE_BUILD_SHIPPING
+#include "PruebaEntrega27.inl"
+#endif
+
     void Tick(float DeltaTime, FSlateApplication& Slate, TSharedRef<ICursor>) override
     {
         UGameViewportClient* View = GEngine ? GEngine->GameViewport.Get() : nullptr;
         auto* World = View ? View->GetWorld() : nullptr;
-        if (!World || !World->IsGameWorld()) { if (PauseMenu) ClosePause(); if (Overlay) Close(); RemoveRouteHUD(); return; }
+        if (!World || !World->IsGameWorld()) { StopRumbafy(); if (PauseMenu) ClosePause(); if (Overlay) Close(); RemoveRouteHUD(); return; }
 #if PLATFORM_WINDOWS
         if (const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BogotaPhonePreview")))
             SonyGamepad.Tick(Slate, Plugin->GetBaseDir() / TEXT("Resources"));
 #endif
+        if (ReloadingWorld.Get() == World) return;
         auto* PC = World->GetFirstPlayerController();
         UObject* Core = DeliveryFor(PC);
         const auto* Open = Core ? FindFProperty<FBoolProperty>(Core->GetClass(), TEXT("PhoneOpen")) : nullptr;
@@ -136,6 +148,13 @@ public:
             NextAudioScan = FPlatformTime::Seconds() + .5;
             AssignAudioCategories();
         }
+        // A traffic preview opens the existing world without selecting or replacing a save.
+        if (!bStartupShown && Core && PC && PC->GetPawn() &&
+            FParse::Param(FCommandLine::Get(), TEXT("BogotaTrafficPreview")))
+        {
+            bStartupShown = true;
+            bAtStartup = false;
+        }
         if (!bStartupShown && Core && PC && PC->GetPawn())
         {
             bStartupShown = true;
@@ -152,11 +171,12 @@ public:
             if (PauseMenu) ShowPausePage(EPausePage::Settings);
         }
         if (bStartupShown && !bAtStartup && PC && !StartupPreparationFinished(PC, View)) return;
+        UpdateRumbafy(World);
         UpdateTutorial(PC, Core, bPhoneOpen);
         UpdateValeriaPortrait();
         TrackSession(PC, Core);
-        TrackSpecialTimers(Core, World);
-        ApplySpecialOfferPremium(Core);
+        TrackOrderTimers(Core, World);
+        RefreshOfferRewards(Core);
         TrackDeliveries(Core);
         StyleVideoMenu(World);
         UpdatePickupMarker(Core);
@@ -237,7 +257,7 @@ public:
 
     static bool IsMapPointVisible(FVector2D Point)
     {
-        return Point.X > .04 && Point.X < .96 && Point.Y > .04 && Point.Y < .96;
+        return Point.X >= 0. && Point.X <= 1. && Point.Y >= 0. && Point.Y <= 1.;
     }
 
     static AActor* ParkedVehicleFor(APlayerController* PC)
@@ -284,6 +304,41 @@ public:
         return Art(bMoto ? TEXT("MotoIconoSolo") : TEXT("CiclaMapa"));
     }
 
+    static void PaintNavigation(UUserWidget* Phone, const FGeometry& Geometry, FSlateWindowElementList& Out,
+        int32 Layer, TFunctionRef<FVector2D(const FVector&)> Project, float Thickness)
+    {
+        const auto* Route = Phone ? FindFProperty<FArrayProperty>(Phone->GetClass(), TEXT("NavigationPoints")) : nullptr;
+        const auto* Point = Route ? CastField<FStructProperty>(Route->Inner) : nullptr;
+        if (!Point || Point->Struct != TBaseStructure<FVector>::Get()) return;
+        FScriptArrayHelper Points(Route, Route->ContainerPtrToValuePtr<void>(Phone));
+        if (Points.Num() < 2) return;
+        TArray<FVector2D> Line;
+        Line.Reserve(Points.Num());
+        for (int32 Index = 0; Index < Points.Num(); ++Index)
+            Line.Add(Project(*reinterpret_cast<const FVector*>(Points.GetRawPtr(Index))));
+        FSlateDrawElement::MakeLines(Out, Layer, Geometry.ToPaintGeometry(), Line,
+            ESlateDrawEffect::None, FLinearColor(.027f,.55f,.85f), true, Thickness);
+    }
+
+    int32 PaintFullMap(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer)
+    {
+        auto Project = [&](const FVector& Position) { return MapPoint(Position) * Geometry.GetLocalSize(); };
+        auto* Core = DeliveryFor(Controller.Get());
+        PaintNavigation(PhoneFor(Core), Geometry, Out, Layer, Project, 3.f);
+        if (const auto* StoreIcon = Art(TEXT("TiendaMapa")))
+            for (const auto& Store : DeliveryStores)
+                if (Store.IsValid() && IsMapPointVisible(MapPoint(Store->GetActorLocation())))
+                    FSlateDrawElement::MakeBox(Out, Layer + 1,
+                        Geometry.ToPaintGeometry(FVector2D(19), FSlateLayoutTransform(Project(Store->GetActorLocation()) - FVector2D(9.5))),
+                        StoreIcon);
+        if (const auto Target = OrderTarget(Core); Target && IsMapPointVisible(MapPoint(*Target))
+            && ReadNumber(Core, TEXT("State"), 0) >= 2)
+            FSlateDrawElement::MakeBox(Out, Layer + 2,
+                Geometry.ToPaintGeometry(FVector2D(22), FSlateLayoutTransform(Project(*Target) - FVector2D(11))),
+                Art(TEXT("Destino")));
+        return Layer + 2;
+    }
+
     int32 PaintMinimap(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer)
     {
         auto* PC = RouteController.Get();
@@ -321,20 +376,7 @@ public:
                         FSlateRenderTransform(FQuat2D(Angle))), Brush);
         };
         auto* Core = DeliveryFor(PC);
-        auto* Phone = PhoneFor(Core);
-        const auto* Route = Phone ? FindFProperty<FArrayProperty>(Phone->GetClass(), TEXT("NavigationPoints")) : nullptr;
-        const auto* RoutePoint = Route ? CastField<FStructProperty>(Route->Inner) : nullptr;
-        if (RoutePoint && RoutePoint->Struct == TBaseStructure<FVector>::Get())
-        {
-            FScriptArrayHelper Points(Route, Route->ContainerPtrToValuePtr<void>(Phone));
-            TArray<FVector2D> Line;
-            Line.Reserve(Points.Num());
-            for (int32 Index = 0; Index < Points.Num(); ++Index)
-                Line.Add(Project(*reinterpret_cast<const FVector*>(Points.GetRawPtr(Index))));
-            if (Line.Num() > 1)
-                FSlateDrawElement::MakeLines(Out, Layer + 1, Geometry.ToPaintGeometry(), Line,
-                    ESlateDrawEffect::None, FLinearColor(1.f,.57f,.12f), true, 2.f);
-        }
+        PaintNavigation(PhoneFor(Core), Geometry, Out, Layer + 1, Project, 4.f);
 
         const auto* WaypointOn = Core ? FindFProperty<FBoolProperty>(Core->GetClass(), TEXT("HasWaypoint")) : nullptr;
         const auto* Waypoint = Core ? FindFProperty<FStructProperty>(Core->GetClass(), TEXT("Waypoint")) : nullptr;
@@ -599,13 +641,19 @@ public:
         }
     }
 
-    static void ReloadCity(UWorld* World)
+    void ReloadCity(UWorld* World)
     {
+        if (!World) return;
+        ReloadingWorld = World;
+        if (Overlay) Close();
+        RemoveRouteHUD();
+        StopRumbafy();
         // Slate callbacks must finish before destroying the current world.
         FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Level = TWeakObjectPtr<UWorld>(World)](float)
         {
             if (Level.IsValid())
-                UGameplayStatics::OpenLevel(Level.Get(), FName(TEXT("/Game/Maps/Bogota_Juego_Final")));
+                UGameplayStatics::OpenLevel(Level.Get(), FName(Level->GetMapName().EndsWith(TEXT("Bogota_Repartos20"))
+                    ? TEXT("/Game/Maps/Bogota_Repartos20") : TEXT("/Game/Maps/Bogota_Juego_Final")));
             return false;
         }));
     }
@@ -662,16 +710,15 @@ public:
         const FString Totals = FPaths::ProjectSavedDir() / TEXT("SaveGames/PhoneDeliveryTotals.txt");
         if (IFileManager::Get().FileExists(*Totals))
             IFileManager::Get().Move(*(Totals + TEXT(".anterior")), *Totals, true);
-        TutorialStep = 0;
+        TutorialStep = 10;
+        TutorialWalkOrigin.Reset();
+        TutorialFinishedUntil = 0.;
         TutorialDeliveries = 0;
         bTutorialDrifted = false;
         bConfirmNew = bAtStartup = false;
         TWeakObjectPtr<UWorld> World(PC->GetWorld());
         ClosePause();
-        if (bHasProfile)
-        {
-            ReloadCity(World.Get());
-        }
+        ReloadCity(World.Get());
         UE_LOG(LogTemp, Display, TEXT("Bogota UI: tutorial de nueva partida iniciado"));
     }
 
@@ -685,7 +732,7 @@ public:
 
     void UpdateTutorial(APlayerController* PC, UObject* Core, bool bPhoneOpen)
     {
-        if (TutorialStep == INDEX_NONE || !PC || !Core || bAtStartup || PC->GetWorld()->IsPaused()) return;
+        if (TutorialStep == INDEX_NONE || !PC || !PC->GetPawn() || !Core || bAtStartup || PC->GetWorld()->IsPaused()) return;
         if (TutorialStep == 7 && !bPhoneOpen)
         {
             const double Now = FPlatformTime::Seconds();
@@ -702,6 +749,24 @@ public:
         switch (TutorialStep)
         {
         case 0: if (Mounted) TutorialStep = 1; break;
+        case 10:
+        {
+            const FVector Position = Pawn->GetActorLocation();
+            const bool bWalkInput = PC->IsInputKeyDown(EKeys::W) || PC->IsInputKeyDown(EKeys::A)
+                || PC->IsInputKeyDown(EKeys::S) || PC->IsInputKeyDown(EKeys::D)
+                || FMath::Abs(PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftX)) > .2f
+                || FMath::Abs(PC->GetInputAnalogKeyState(EKeys::Gamepad_LeftY)) > .2f;
+            if (!TutorialWalkOrigin || !bWalkInput || Mounted || bPhoneOpen) TutorialWalkOrigin = Position;
+            if (!Mounted && !bPhoneOpen && bWalkInput && FVector::DistSquared2D(*TutorialWalkOrigin, Position) > FMath::Square(25.))
+            {
+                TutorialStep = 11;
+                TutorialRunHintUntil = PC->GetWorld()->GetTimeSeconds() + 5.;
+            }
+            break;
+        }
+        case 11:
+            if (PC->GetWorld()->GetTimeSeconds() >= TutorialRunHintUntil || Mounted) TutorialStep = Mounted ? 1 : 0;
+            break;
         case 1: if (State == 2) TutorialStep = TutorialDeliveries == 0 && !bTutorialDrifted ? 9 : 2; break;
         case 9:
             bTutorialDrifted = QueryBool(Handling, TEXT("IsDrifting"));
@@ -736,8 +801,23 @@ public:
             UGameplayStatics::PlaySound2D(World, Cue, .65f);
     }
 
+    bool RescueLesson() const { return QueryBool(RescueSubsystem(), TEXT("IsRescueLessonActive")); }
+
     FText TutorialText() const
     {
+        if (RescueLesson())
+        {
+            if (!QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending")))
+                return FText::FromString(TEXT("Ya marqué tu cicla en el mapa. Ve hasta allí y monta con F."));
+            if (Overlay && CurrentPhonePage == TEXT("Servicios"))
+                return FText::FromString(TEXT("En Rescate, pulsa Recuperar. Este primer rescate es gratis."));
+            if (Overlay) return FText::FromString(TEXT("Abre Servicios y busca Rescate."));
+            return FText::FromString(TEXT("Se llevaron tu cicla. Abre el celular con Tab y entra a Servicios para recuperarla gratis."));
+        }
+        if (QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending")))
+            return FText::FromString(TEXT("Se llevaron tu vehículo. Abre Servicios en el celular para pagar el rescate."));
+        if (TutorialStep == 10) return FText::FromString(TEXT("Usa W, A, S y D para moverte a pie."));
+        if (TutorialStep == 11) return FText::FromString(TEXT("Mientras caminas, mantén Shift para correr."));
         if (TutorialStep == 1 && TutorialDeliveries == 1)
             return FText::FromString(TEXT("¡Bien hecho! Abre Pedidos con Tab y haz una segunda entrega."));
         if (TutorialStep == 1 && TutorialDeliveries >= 2)
@@ -766,7 +846,7 @@ public:
                 ? TEXT("Cuando estés cerca, mantén E para entregar.") : TEXT("Sigue la ruta al cliente."));
         static const TCHAR* Tips[] = {
             TEXT("Soy Valeria. Busca la cicla en el minimapa y pulsa F para montar."),
-            TEXT("Abre el celular con Tab. En Pedidos, mantén pulsada la oferta más cercana."),
+            TEXT("Tab abre el celular. Entra a Pedidos y elige una oferta."),
             TEXT("Sigue la ruta al local. Baja de la cicla con F y entra a pie."),
             TEXT("Acércate al producto señalado y mantén E para recogerlo."),
             TEXT("Ve a la caja señalada y mantén E para pagar."),
@@ -788,6 +868,7 @@ public:
             StartupWorld = World;
             StartupPreparation.Reset();
             StartupWaitStarted = 0.;
+            ReadySince = 0.;
             auto* PrepClass = FindObject<UClass>(nullptr,
                 TEXT("/Game/Reconstruction/Optimization/BP_StartupPreparation.BP_StartupPreparation_C"));
             if (PrepClass)
@@ -826,7 +907,20 @@ public:
         }
         if (StartupWaitStarted == 0.) StartupWaitStarted = FPlatformTime::Seconds();
         const auto Elapsed = FPlatformTime::Seconds() - StartupWaitStarted;
-        if (Elapsed < 30.) return false;
+        // A saved game can stall on the Blueprint's original spawn sector.
+        // Wait for a continuous, playable world before releasing its input locks.
+        auto* Pawn=PC->GetPawn().Get();
+        auto* World=PC->GetWorld();
+        FHitResult Support;
+        const bool Ready = Pawn && World && World->HasBegunPlay() && !IsAsyncLoading()
+            && UKismetRenderingLibrary::NumPrecompilingPSOsRemaining()==0 && World->AreAlwaysLoadedLevelsLoaded()
+            && World->LineTraceSingleByChannel(Support,Pawn->GetActorLocation(),
+                Pawn->GetActorLocation()-FVector(0,0,250),ECC_Visibility,
+                FCollisionQueryParams(SCENE_QUERY_STAT(CiudadReady),false,Pawn));
+        if(!Ready)ReadySince=0.;
+        else if(ReadySince==0.)ReadySince=Elapsed;
+        const bool Stable=Ready && Elapsed>=9. && Elapsed-ReadySince>=2.;
+        if (Elapsed < 30. && !Stable) return false;
 
         // A missing readiness signal must not leave its widget and input locks active forever.
         if (auto* Loading = Cast<UUserWidget>(ReadObject(Preparation, TEXT("LoadingScreen"))))
@@ -839,9 +933,12 @@ public:
             }
         }
         Preparation->SetActorTickEnabled(false);
+        PC->SetInputMode(FInputModeGameOnly());
+        PC->SetShowMouseCursor(false);
         if (LoadingCover) View->RemoveViewportWidgetContent(LoadingCover.ToSharedRef());
         LoadingCover.Reset();
-        UE_LOG(LogTemp, Warning, TEXT("Bogota UI: preparacion agotada; se entrega el control al menu inicial"));
+        UE_LOG(LogTemp, Display, TEXT("Ciudad22 startup elapsed=%.2f stable=%d shaders=%d"),Elapsed,int(Stable),UKismetRenderingLibrary::NumPrecompilingPSOsRemaining());
+        if(!Stable)UE_LOG(LogTemp,Warning,TEXT("Bogota UI: preparacion agotada"));
         return true;
     }
 
@@ -870,6 +967,7 @@ public:
         if (!View || !PC) return;
         if (PauseMenu) View->RemoveViewportWidgetContent(PauseMenu.ToSharedRef());
         PausePage = Page;
+        bConfirmNew = false;
         PendingSlot = INDEX_NONE;
         PauseStatus = FText::GetEmpty();
         static const FSlateColorBrush Shade(FLinearColor(0, 0, 0, .55f));
@@ -894,7 +992,8 @@ public:
                   .Text(FText::FromString(Title))]];
         else
             Actions->AddSlot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,14)
-                [SNew(STextBlock).Font(SecondaryFont(20)).Text(FText::FromString(Title))];
+                [SNew(STextBlock).Font(SecondaryFont(20)).WrapTextAt(310).Justification(ETextJustify::Center)
+                 .Text(FText::FromString(Title))];
         auto Button = [&](TFunction<FText()> Label, FOnClicked Execute, bool bEnabled = true)
         {
             if (bAtStartup)
@@ -927,7 +1026,7 @@ public:
             Fixed(TEXT("AJUSTES"), FOnClicked::CreateLambda([this] { ShowPausePage(EPausePage::Settings); return FReply::Handled(); }));
             Fixed(TEXT("SALIR DEL JUEGO"), FOnClicked::CreateLambda([this] { ShowPausePage(EPausePage::Exit); return FReply::Handled(); }));
             Actions->AddSlot().AutoHeight().HAlign(HAlign_Center).Padding(0,8)
-                [SNew(STextBlock).Font(SecondaryFont(11)).WrapTextAt(310).Text_Lambda([this] { return PauseStatus; })];
+                [SNew(STextBlock).Font(SecondaryFont(11)).WrapTextAt(310).Text_Lambda([this] { return PauseStatus.IsEmpty() ? FText::FromString(TEXT("BOGOTÁ VOXEL   ·   CIUDAD 32")) : PauseStatus; })];
         }
         else if (Page == EPausePage::Main)
         {
@@ -1316,6 +1415,8 @@ private:
         return Record;
     }
 
+    static constexpr int32 ExpenseRecord = -2;
+
     struct FStatsSummary
     {
         int32 Count = 0;
@@ -1334,7 +1435,8 @@ private:
         const int32 DaysSinceMonday = static_cast<int32>(Today.GetDayOfWeek());
         if (StatsPeriod == 2)
         {
-            Summary.Count = Deliveries - DeliveryHistory.Num();
+            Summary.Count = Deliveries;
+            for (const auto& Row : DeliveryHistory) if (Row.Kind != ExpenseRecord) --Summary.Count;
             Summary.Money = Earnings;
             for (const auto& Row : DeliveryHistory) Summary.Money -= Row.Payment;
         }
@@ -1342,7 +1444,7 @@ private:
         {
             const int32 Age = (Today - Row.Date.GetDate()).GetDays();
             if ((StatsPeriod == 0 && Age != 0) || (StatsPeriod == 1 && (Age < 0 || Age > DaysSinceMonday))) continue;
-            ++Summary.Count;
+            if (Row.Kind != ExpenseRecord) ++Summary.Count;
             Summary.Money += Row.Payment;
             Summary.Meters += Row.Meters;
             if (Row.Kind >= 0) ++Summary.Kinds.FindOrAdd(Row.Kind);
@@ -1356,67 +1458,126 @@ private:
         SummaryDate = Today;
     }
 
-    void TrackDeliveries(UObject* Core)
+    static FString SerializeLedgerRecord(const FDeliveryRecord& Entry)
     {
-        if (!Core) { StatsCore.Reset(); return; }
-        const auto* Developer = FindFProperty<FBoolProperty>(Core->GetClass(), TEXT("DeveloperMode"));
-        const bool bDeveloper = Developer && Developer->GetPropertyValue_InContainer(Core);
-        const int32 Active = CountItems(Core, TEXT("ActiveOrders"));
-        const int32 Balance = static_cast<int32>(ReadNumber(Core, TEXT("Balance"), 0));
-        const auto* Status = FindFProperty<FTextProperty>(Core->GetClass(), TEXT("StatusMessage"));
-        const FString Message = Status ? Status->GetPropertyValue_InContainer(Core).ToString() : FString();
-        const FString File = FPaths::ProjectSavedDir() / TEXT("SaveGames/PhoneDeliveryTotals.txt");
-        if (StatsCore.Get() != Core)
+        return FString::Printf(TEXT("%s|%lld|%.3f|%d|%d|%d|%d"), *Entry.Date.ToIso8601(),
+            Entry.Payment, Entry.Meters, Entry.Kind, Entry.Zone.X, Entry.Zone.Y, int32(Entry.bHasZone));
+    }
+
+    static bool ReadLedgerRecord(const FString& Text, FDeliveryRecord& Entry)
+    {
+        TArray<FString> Fields;
+        Text.ParseIntoArray(Fields, TEXT("|"), false);
+        if (Fields.Num() != 7 || !FDateTime::ParseIso8601(*Fields[0], Entry.Date)) return false;
+        Entry.Payment = FCString::Atoi64(*Fields[1]);
+        Entry.Meters = FCString::Atod(*Fields[2]);
+        Entry.Kind = FCString::Atoi(*Fields[3]);
+        Entry.Zone = FIntPoint(FCString::Atoi(*Fields[4]), FCString::Atoi(*Fields[5]));
+        Entry.bHasZone = Fields[6] == TEXT("1");
+        return FMath::IsFinite(Entry.Meters) && Entry.Meters >= 0;
+    }
+
+    static void AppendLedgerRecord(FScriptMapHelper& Map, const FDeliveryRecord& Entry)
+    {
+        const FName Counter(TEXT("NetLedgerSequence"));
+        const int32 Sequence = ServiceValue(Map, Counter) + 1;
+        const FName Key(*FString::Printf(TEXT("NetLedger:%d:%s"), Sequence, *SerializeLedgerRecord(Entry)));
+        Map.AddPair(&Key, &Sequence);
+        Map.AddPair(&Counter, &Sequence);
+    }
+
+    void LoadLedger(FScriptMapHelper& Map)
+    {
+        const FName Version(TEXT("NetLedgerVersion"));
+        const FName LegacyCount(TEXT("NetLedgerLegacyCount"));
+        const FName LegacyEarnings(TEXT("NetLedgerLegacyEarnings"));
+        DeliveryHistory.Reset();
+        if (!ServiceValue(Map, Version))
         {
-            StatsCore = Core;
+            const FString File = FPaths::ProjectSavedDir() / TEXT("SaveGames/PhoneDeliveryTotals.txt");
             FString Stored;
             FFileHelper::LoadFileToString(Stored, *File);
             TArray<FString> Values;
             Stored.ParseIntoArrayLines(Values);
-            Deliveries = Values.IsValidIndex(0) ? FMath::Max(0, FCString::Atoi(*Values[0])) : 0;
-            Earnings = Values.IsValidIndex(1) ? FMath::Max<int64>(0, FCString::Atoi64(*Values[1])) : 0;
-            DeliveryHistory.Reset();
+            int32 Count = Values.IsValidIndex(0) ? FMath::Max(0, FCString::Atoi(*Values[0])) : 0;
+            int64 EarningsBeforeRecords = Values.IsValidIndex(1) ? FCString::Atoi64(*Values[1]) : 0;
             for (int32 Index = 2; Index < Values.Num(); ++Index)
             {
-                TArray<FString> Fields;
-                Values[Index].ParseIntoArray(Fields, TEXT("|"), false);
-                FDeliveryRecord Row;
-                if (Fields.Num() != 7 || !FDateTime::ParseIso8601(*Fields[0], Row.Date)) continue;
-                Row.Payment = FCString::Atoi64(*Fields[1]);
-                Row.Meters = FCString::Atod(*Fields[2]);
-                Row.Kind = FCString::Atoi(*Fields[3]);
-                Row.Zone = FIntPoint(FCString::Atoi(*Fields[4]), FCString::Atoi(*Fields[5]));
-                Row.bHasZone = Fields[6] == TEXT("1");
-                if (Row.Payment > 0 && FMath::IsFinite(Row.Meters) && Row.Meters >= 0) DeliveryHistory.Add(Row);
+                FDeliveryRecord Entry;
+                if (!ReadLedgerRecord(Values[Index], Entry)) continue;
+                if (Entry.Kind != ExpenseRecord) --Count;
+                EarningsBeforeRecords -= Entry.Payment;
+                AppendLedgerRecord(Map, Entry);
             }
-            RefreshDeliverySummary();
+            const int32 LegacyMoney = static_cast<int32>(FMath::Clamp<int64>(EarningsBeforeRecords, MIN_int32, MAX_int32));
+            const int32 Format = 1;
+            Map.AddPair(&LegacyCount, &Count);
+            Map.AddPair(&LegacyEarnings, &LegacyMoney);
+            Map.AddPair(&Version, &Format);
+        }
+        Deliveries = ServiceValue(Map, LegacyCount);
+        Earnings = ServiceValue(Map, LegacyEarnings);
+        for (FScriptMapHelper::FIterator It(Map); It; ++It)
+        {
+            FString Key = reinterpret_cast<const FName*>(Map.GetKeyPtr(It))->ToString();
+            if (!Key.RemoveFromStart(TEXT("NetLedger:"))) continue;
+            int32 Colon = INDEX_NONE;
+            FDeliveryRecord Entry;
+            if (!Key.FindChar(TEXT(':'), Colon) || !ReadLedgerRecord(Key.Mid(Colon + 1), Entry)) continue;
+            if (Entry.Kind != ExpenseRecord) ++Deliveries;
+            Earnings += Entry.Payment;
+            DeliveryHistory.Add(Entry);
+        }
+        const FName Completed(TEXT("CompletedDeliveries"));
+        if (!Map.FindValueFromHash(&Completed) && Deliveries > 0)
+            Map.AddPair(&Completed, &Deliveries);
+        RefreshDeliverySummary();
+    }
+
+    void TrackDeliveries(UObject* Core)
+    {
+        if (!Core) { StatsCore.Reset(); return; }
+        const auto* Dev = FindFProperty<FBoolProperty>(Core->GetClass(), TEXT("DeveloperMode"));
+        const bool bDeveloper = Dev && Dev->GetPropertyValue_InContainer(Core);
+        const int32 Active = CountItems(Core, TEXT("ActiveOrders"));
+        const int32 Balance = static_cast<int32>(ReadNumber(Core, TEXT("Balance"), 0));
+        if (StatsCore.Get() != Core)
+        {
+            StatsCore = Core;
+            if (auto Map = PaintMap(Core)) LoadLedger(*Map);
             PreviousActive = Active;
             PreviousBalance = Balance;
             bPreviousDeveloper = bDeveloper;
         }
         const int64 Payment = static_cast<int64>(Balance) - PreviousBalance;
-        const bool bCompleted = PreviousActive > Active && Message.StartsWith(TEXT("Entrega completada"));
-        if (!bDeveloper && !bPreviousDeveloper && bCompleted && Payment > 0)
+        const auto* Status = FindFProperty<FTextProperty>(Core->GetClass(), TEXT("StatusMessage"));
+        const bool bCompleted = PreviousActive > Active && Status &&
+            Status->GetPropertyValue_InContainer(Core).ToString().StartsWith(TEXT("Entrega completada"));
+        if (!bAtStartup && !bDeveloper && !bPreviousDeveloper && (bCompleted || Payment < 0))
         {
-            Deliveries += PreviousActive - Active;
+            if (bCompleted) Deliveries += PreviousActive - Active;
+            FDeliveryRecord Entry = bCompleted ? PreviousOrder : FDeliveryRecord{};
+            Entry.Date = FDateTime::Now();
+            Entry.Payment = Payment;
+            if (!bCompleted) Entry.Kind = ExpenseRecord;
             Earnings += Payment;
-            PreviousOrder.Date = FDateTime::Now();
-            PreviousOrder.Payment = Payment;
-            DeliveryHistory.Add(PreviousOrder);
+            DeliveryHistory.Add(Entry);
             RefreshDeliverySummary();
-            FString Data = FString::Printf(TEXT("%d\n%lld"), Deliveries, Earnings);
-            for (const auto& Row : DeliveryHistory)
-                Data += FString::Printf(TEXT("\n%s|%lld|%.3f|%d|%d|%d|%d"), *Row.Date.ToString(TEXT("%Y-%m-%dT%H:%M:%S")),
-                    Row.Payment, Row.Meters, Row.Kind, Row.Zone.X, Row.Zone.Y, int32(Row.bHasZone));
-            IFileManager::Get().MakeDirectory(*FPaths::GetPath(File), true);
-            const FString Temp = File + TEXT(".tmp");
-            if (!FFileHelper::SaveStringToFile(Data, *Temp)
-                || !IFileManager::Get().Move(*File, *Temp, true))
-                UE_LOG(LogTemp, Warning, TEXT("Could not save phone delivery totals"));
+            if (auto Map = PaintMap(Core))
+            {
+                AppendLedgerRecord(*Map, Entry);
+                if (bCompleted)
+                {
+                    const FName Key(TEXT("CompletedDeliveries"));
+                    const int32 Count = ServiceValue(*Map, Key) + PreviousActive - Active;
+                    Map->AddPair(&Key, &Count);
+                }
+                if (!QueryBool(Core, TEXT("SaveProfile")))
+                    UE_LOG(LogTemp, Warning, TEXT("Bogota: no se guardó el movimiento del saldo"));
+            }
         }
         if (SummaryDate != FDateTime::Today()) RefreshDeliverySummary();
-        if (ReadNumber(Core, TEXT("State"), 0) == 3) PreviousOrder = ReadDeliveryRecord(Core);
-        else PreviousOrder = {};
+        PreviousOrder = ReadNumber(Core, TEXT("State"), 0) == 3 ? ReadDeliveryRecord(Core) : FDeliveryRecord{};
         PreviousActive = Active;
         PreviousBalance = Balance;
         bPreviousDeveloper = bDeveloper;
@@ -1527,6 +1688,7 @@ private:
     {
         ActionPosition.Reset();
         BikePosition.Reset();
+        bCanUseAction = bActionCheckout = false;
         if (!bRouteVisible || QueryBool(RescueSubsystem(), TEXT("IsRobberyPromptActive"))) return;
         const FVector2D Size = UWidgetLayoutLibrary::GetViewportWidgetGeometry(PC).GetLocalSize();
         auto Project = [PC, Size](const FVector& Anchor) -> TOptional<FVector2D>
@@ -1557,7 +1719,9 @@ private:
                 Core->ProcessEvent(Query, Args.GetStructMemory());
                 if (Result->GetObjectPropertyValue_InContainer(Args.GetStructMemory()) != CurrentStore) return;
             }
-            if (QueryBool(Core, TEXT("ShopReady")))
+            bActionCheckout = PendingProducts(Core) == 0;
+            bCanUseAction = bActionCheckout ? QueryBool(Core, TEXT("ShopReady")) : QueryBool(Core, TEXT("IsAtTarget"));
+            if (bActionCheckout)
             {
                 if (const auto* Counter = Cast<UPrimitiveComponent>(ReadObject(CurrentStore, TEXT("Counter"))))
                     ActionPosition = Project(Counter->Bounds.Origin + FVector(0,0,Counter->Bounds.BoxExtent.Z + 60.));
@@ -1567,8 +1731,9 @@ private:
             else if (const auto Target = OrderTarget(Core))
                 ActionPosition = Project(*Target + FVector(0,0,100));
         }
-        else if (CanDeliver(Core))
+        else if (RouteAction == 3)
         {
+            bCanUseAction = CanDeliver(Core);
             auto* Recipient = Cast<AActor>(ReadObject(Core, TEXT("Recipient")));
             if (IsValid(Recipient))
             {
@@ -1607,11 +1772,11 @@ private:
             [SNew(STextBlock).Font(SecondaryFont(12)).Text(FText::FromString(TEXT("PEDIDO EN CURSO")))];
         List->AddSlot().AutoHeight().Padding(0,4)
             [SNew(STextBlock).Font(SecondaryFont(12)).ColorAndOpacity(FLinearColor(1,.70f,.22f))
-             .Visibility_Lambda([this] { return FocusedSpecialSeconds >= 0 ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+             .Visibility_Lambda([this] { return FocusedOrderSeconds >= 0 ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
              .Text_Lambda([this] {
-                 if (FocusedSpecialSeconds == 0) return FText::FromString(TEXT("Bonificación vencida"));
-                 return FText::FromString(FString::Printf(TEXT("Especial  %d:%02d"),
-                     FocusedSpecialSeconds / 60, FocusedSpecialSeconds % 60));
+                 if (FocusedOrderSeconds == 0) return FText::FromString(TEXT("Tiempo agotado · Entrega sin pago"));
+                 return FText::FromString(FString::Printf(TEXT("%d:%02d  ·  %s"),
+                     FocusedOrderSeconds / 60, FocusedOrderSeconds % 60, *Pesos(FocusedOrderPayment)));
              })];
         for (int32 Step = 0; Step < 3; ++Step)
             List->AddSlot().AutoHeight().Padding(0,3)
@@ -1667,6 +1832,12 @@ private:
 
     void UpdateRouteHUD(UGameViewportClient* View, APlayerController* PC, UObject* Core, bool bPhoneOpen)
     {
+        if (auto* Pawn = PC ? PC->GetPawn().Get() : nullptr)
+        {
+            if (bPhoneOpen || Overlay || PauseMenu || LoadingCover || bAtStartup)
+                Pawn->Tags.AddUnique(TEXT("TMInputBlocked"));
+            else Pawn->Tags.Remove(TEXT("TMInputBlocked"));
+        }
         auto* HUD = PC ? PC->GetHUD() : nullptr;
         if (PauseMenu && HUD && HUD->GetClass()->GetFName() == FName(TEXT("BP_BlueprintHUD_C")))
         {
@@ -1721,10 +1892,16 @@ private:
         RouteViewport = View;
         static const FSlateColorBrush ActionCaption(FLinearColor(.012f,.035f,.052f,.82f));
         static const FSlateColorBrush ActionFill(FLinearColor(.10f,.58f,.53f,.96f));
-        RouteHUD = SNew(SOverlay).Visibility(EVisibility::HitTestInvisible)
+        const auto RouteDecorations = SNew(SOverlay).Visibility(EVisibility::HitTestInvisible)
+          + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(20,20,0,0)
+          [SNew(SBorder).BorderImage(&ActionCaption).Padding(12,6)
+           .Visibility_Lambda([this]{return TutorialStep==1 && !Overlay && !PauseMenu && !RescueLesson()
+             ? EVisibility::HitTestInvisible:EVisibility::Collapsed;})
+           [SNew(STextBlock).Font(SecondaryFont(16)).ColorAndOpacity(FLinearColor::White)
+            .Text(FText::FromString(TEXT("TAB   ·   Celular   /   Pedidos")))]]
           + SOverlay::Slot().HAlign(HAlign_Fill).VAlign(VAlign_Bottom).Padding(24,0,24,22)
           [SNew(SScaleBox).Stretch(EStretch::ScaleToFit).StretchDirection(EStretchDirection::DownOnly)
-           .Visibility_Lambda([this] { return TutorialStep != INDEX_NONE && !PauseMenu && !Overlay
+           .Visibility_Lambda([this] { return ((TutorialStep != INDEX_NONE && TutorialStep != 1) || RescueLesson() || QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending"))) && !PauseMenu && !Overlay
                ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
            [SNew(SBox).WidthOverride(880).MinDesiredHeight(160)
             [SNew(SOverlay)
@@ -1735,7 +1912,7 @@ private:
               [SNew(SVerticalBox)
                + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,8)
                [SNew(STextBlock).Font(SecondaryFont(17)).ColorAndOpacity(FLinearColor(.35f,.86f,.83f))
-                .Text_Lambda([this] { return FText::FromString(TutorialStep == 0 ? TEXT("VALERIA · CICLA")
+                .Text_Lambda([this] { return FText::FromString((RescueLesson() || QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending"))) ? TEXT("VALERIA · RESCATE") : TutorialStep >= 10 ? TEXT("VALERIA · MOVIMIENTO") : TutorialStep == 0 ? TEXT("VALERIA · CICLA")
                     : TutorialStep == 7 ? TEXT("VALERIA · TUTORIAL COMPLETO")
                     : TutorialStep == 6 ? TEXT("VALERIA · SERVICIOS") : TutorialStep == 9 ? TEXT("VALERIA · DERRAPE") : TEXT("VALERIA · PEDIDO")); })]
                + SVerticalBox::Slot().AutoHeight()
@@ -1743,8 +1920,9 @@ private:
                 .Text_Lambda([this] { return TutorialText(); })]]
               + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,14,0)
               [SNew(SBox).WidthOverride(98).HeightOverride(43)
-               .Visibility_Lambda([this] { return ((TutorialStep >= 0 && TutorialStep <= 6 && (TutorialStep != 2 || NearTutorialStore())) || TutorialStep == 9)
-                   && (TutorialStep != 5 || CanDeliver(DeliveryFor(RouteController.Get())))
+               .Visibility_Lambda([this] { return !RescueLesson() && !QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending"))
+                   && (((TutorialStep >= 0 && TutorialStep <= 6 && (TutorialStep != 2 || NearTutorialStore())) || TutorialStep == 9)
+                   && (TutorialStep != 5 || CanDeliver(DeliveryFor(RouteController.Get()))))
                    ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
                [SNew(SOverlay)
                 + SOverlay::Slot()[SNew(SImage).Image(Art(TEXT("TeclaTutorial")))]
@@ -1778,7 +1956,9 @@ private:
               [SNew(STextBlock).Font(SecondaryFont(13)).Text_Lambda([this]
                {
                    const APawn* Rider = RouteController.IsValid() ? RouteController->GetPawn().Get() : nullptr;
-                   return FText::FromString(FString::Printf(TEXT("%d km/h"), Rider ? FMath::RoundToInt(Rider->GetVelocity().Size2D() * .036) : 0));
+                   const auto* Bus=Rider?Rider->GetAttachParentActor():nullptr;
+                   const double Speed=Bus && Bus->ActorHasTag(TEXT("CiudadBus"))?Bus->GetVelocity().Size2D():(Rider?Rider->GetVelocity().Size2D():0.);
+                   return FText::FromString(FString::Printf(TEXT("%d km/h"),FMath::RoundToInt(Speed*.036)));
                })]]]]
            + SVerticalBox::Slot().AutoHeight().Padding(0,6,0,0)[DeliveryChecklist()]]
           + SOverlay::Slot()
@@ -1808,6 +1988,7 @@ private:
             .Visibility_Lambda([this] { return ActionPosition && !Overlay ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
             + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,3)
             [SNew(SOverlay)
+             .Visibility_Lambda([this] { return bCanUseAction ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
              + SOverlay::Slot()[SNew(SImage).Image(&ActionCaption)]
              + SOverlay::Slot()
              [SNew(SProgressBar).BackgroundImage(FCoreStyle::Get().GetBrush("NoBrush"))
@@ -1820,16 +2001,67 @@ private:
              [SNew(STextBlock).Font(SecondaryFont(15)).ColorAndOpacity(FLinearColor::White)
               .Text_Lambda([this] {
                   if (RouteAction == 3) return FText::FromString(TEXT("Mantén para entregar"));
-                  return FText::FromString(QueryBool(DeliveryFor(RouteController.Get()), TEXT("ShopReady"))
-                      ? TEXT("Mantén para pagar") : TEXT("Mantén para recoger"));
+                  return FText::FromString(bActionCheckout ? TEXT("Mantén para pagar") : TEXT("Mantén para recoger"));
               })]]
             + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,0,0,2)
             [SNew(SBox).WidthOverride(39).HeightOverride(33)
+             .Visibility_Lambda([this] { return bCanUseAction ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
              [SNew(SImage).Image_Lambda([this] { return ActionGlyph(RouteAction); })]]
             + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
             [SNew(SBox).WidthOverride(22).HeightOverride(22)
              [SNew(SImage).Image(Art(TEXT("JugadorMapa"))).ColorAndOpacity(FLinearColor(.35f,.87f,1.f))
               .RenderTransformPivot(FVector2D(.5,.5)).RenderTransform(FSlateRenderTransform(FQuat2D(PI)))]]]];
+        // Only the exit button may receive input. Keep the rest of the HUD transparent to clicks.
+        auto TransitPawn = [this]() -> APawn* {
+            if (!RouteController.IsValid() || bAtStartup || LoadingCover || PauseMenu || Overlay) return nullptr;
+            return RouteController->GetPawn().Get();
+        };
+        RouteHUD = SNew(SOverlay).Visibility(EVisibility::SelfHitTestInvisible)
+          + SOverlay::Slot()[RouteDecorations]
+          + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(0,22,0,0)
+          [SNew(SBorder).BorderImage(&ActionCaption).Padding(14,8)
+           .Visibility_Lambda([TransitPawn] {
+               const auto* P = TransitPawn();
+               return P && (P->ActorHasTag(TEXT("TMPlatform")) || P->ActorHasTag(TEXT("TMReady"))
+                   || P->ActorHasTag(TEXT("TMDelay")) || P->ActorHasTag(TEXT("TMRide"))
+                   || P->ActorHasTag(TEXT("TMExiting")) || P->ActorHasTag(TEXT("TMExitReady")))
+                   ? EVisibility::SelfHitTestInvisible : EVisibility::Collapsed;
+           })
+           [SNew(SVerticalBox).Visibility(EVisibility::SelfHitTestInvisible)
+            + SVerticalBox::Slot().AutoHeight()
+            [SNew(STextBlock).Font(SecondaryFont(16)).ColorAndOpacity(FLinearColor::White)
+             .Visibility(EVisibility::HitTestInvisible).Justification(ETextJustify::Center).WrapTextAt(420.f)
+             .Text_Lambda([TransitPawn] {
+                 const auto* P = TransitPawn();
+                 if (!P) return FText::GetEmpty();
+                 if (P->ActorHasTag(TEXT("TMExiting"))) return FText::FromString(TEXT("TransMilenio   ·   Bajando al andén"));
+                 if (P->ActorHasTag(TEXT("TMDelay"))) return FText::FromString(TEXT("Demora en la ruta   ·   H para volver al último andén"));
+                 if (P->ActorHasTag(TEXT("TMRide")) || P->ActorHasTag(TEXT("TMExitReady"))) {
+                     for (const FName& Tag : P->Tags) {
+                         FString Info = Tag.ToString();
+                         if (Info.RemoveFromStart(TEXT("TMInfo "))) return FText::FromString(Info);
+                     }
+                     return FText::FromString(TEXT("TransMilenio   ·   A bordo"));
+                 }
+                 if (P->ActorHasTag(TEXT("TMReady"))) return FText::FromString(TEXT("Puertas abiertas   ·   Camina hacia el bus para subir"));
+                 return FText::FromString(TEXT("TransMilenio   ·   Espera a que se abran las puertas"));
+             })]
+            + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+            [SNew(SButton).ButtonStyle(FCoreStyle::Get(),"NoBorder").IsFocusable(false).ContentPadding(0)
+             .Visibility_Lambda([this,TransitPawn] {
+                 const auto* P = TransitPawn();
+                 if (!P || !P->ActorHasTag(TEXT("TMExitReady")) || P->ActorHasTag(TEXT("TMExiting"))) return EVisibility::Collapsed;
+                 return RouteController->bShowMouseCursor ? EVisibility::Visible : EVisibility::HitTestInvisible;
+             })
+             .OnClicked_Lambda([TransitPawn] {
+                 auto* P = TransitPawn();
+                 if (P && P->ActorHasTag(TEXT("TMExitReady")) && !P->ActorHasTag(TEXT("TMExiting")))
+                     P->Tags.AddUnique(FName(TEXT("TMExitRequest")));
+                 return FReply::Handled();
+             })
+             [SNew(SBorder).BorderImage(&ActionFill).Padding(18,6).Visibility(EVisibility::HitTestInvisible)
+              [SNew(STextBlock).Font(SecondaryFont(15)).ColorAndOpacity(FLinearColor(.005f,.025f,.04f))
+               .Text(FText::FromString(TEXT("BAJARSE    ·    E  /  A (mando)")))]]]]];
         View->AddViewportWidgetContent(RouteHUD.ToSharedRef(), 1100);
     }
 
@@ -1837,7 +2069,6 @@ private:
     {
         const auto* Portrait = Art(TEXT("RetratoValeria"));
         const float Height = Portrait ? Width * Portrait->ImageSize.Y / Portrait->ImageSize.X : Width;
-        static const FSlateColorBrush Mouth(FLinearColor(.21f,.076f,.049f));
         return SNew(SBox).WidthOverride(Width).HeightOverride(Height)
             [SNew(SOverlay).RenderTransformPivot(FVector2D(.5, .85))
              .RenderTransform_Lambda([this]() -> TOptional<FSlateRenderTransform> {
@@ -1845,12 +2076,7 @@ private:
                  const float Nod = Age < 6. ? .016f * FMath::Sin(Age * 7.) : 0.f;
                  return FSlateRenderTransform(FQuat2D(Nod));
              })
-             + SOverlay::Slot()[SNew(SImage).Image(Portrait)]
-             + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(Width*.402f, Height*.585f, 0, 0)
-             [SNew(SBox).WidthOverride(Width*.075f).HeightOverride_Lambda([this, Height]() -> FOptionalSize {
-                 const double Age = FPlatformTime::Seconds() - ValeriaLineStarted;
-                 return Age < 6. ? Height * .019f * FMath::Square(FMath::Sin(Age * 12.)) : 0.f;
-             })[SNew(SImage).Image(&Mouth)]]];
+             + SOverlay::Slot()[SNew(SImage).Image(Portrait)]];
     }
 
     void UpdateValeriaPortrait()
@@ -1879,7 +2105,8 @@ private:
         const FString File = FPaths::Combine(Plugin->GetBaseDir(), TEXT("Resources"), Name + TEXT(".png"));
         UTexture2D* Texture = FImageUtils::ImportFileAsTexture2D(File);
         if (!Texture) return nullptr;
-        Texture->Filter = TF_Bilinear;
+        Texture->Filter = Name.StartsWith(TEXT("Rumbafy")) && !Name.Contains(TEXT("/"))
+            ? TF_Nearest : TF_Bilinear;
         Texture->NeverStream = true;
         Texture->UpdateResource();
         auto Entry = MakeUnique<FArt>();
@@ -2106,7 +2333,21 @@ private:
     static void StoreSession(FScriptMapHelper& Map, APlayerController* PC, AActor* Clock)
     {
         auto* Pawn = PC->GetPawn().Get();
-        const FVector Point = Pawn->GetActorLocation();
+        FVector Point = Pawn->GetActorLocation();
+        if (const AActor* Parent = Pawn->GetAttachParentActor(); Parent &&
+            (Parent->ActorHasTag(TEXT("CiudadBus")) || Parent->GetClass()->GetFName() == TEXT("BP_Traffic_TransMilenio_C")))
+        {
+            for (FName Tag : Pawn->Tags)
+            {
+                FString Anchor = Tag.ToString();
+                FVector Platform;
+                if (Anchor.RemoveFromStart(TEXT("BogotaTransitPlatform ")) && Platform.InitFromString(Anchor))
+                {
+                    Point = Platform;
+                    break;
+                }
+            }
+        }
         const FRotator View = PC->GetControlRotation();
         const int32 Day = static_cast<int32>(ReadNumber(Clock, TEXT("GameDay"), 1));
         const double Phase = ReadNumber(Clock, TEXT("CycleSeconds"), 0.);
@@ -2161,11 +2402,22 @@ private:
     void RestoreSession(FScriptMapHelper& Map, APlayerController* PC, AActor* ClockActor)
     {
         if (ServiceValue(Map, TEXT("SessionVersion")) != 1) return;
-        const FVector Point(ServiceValue(Map, TEXT("SessionX")) / 100.,
+        FVector Point(ServiceValue(Map, TEXT("SessionX")) / 100.,
             ServiceValue(Map, TEXT("SessionY")) / 100., ServiceValue(Map, TEXT("SessionZ")) / 100.);
         const FRotator View(ServiceValue(Map, TEXT("SessionPitch")) / 1000.,
             ServiceValue(Map, TEXT("SessionYaw")) / 1000., 0.);
         auto* Pawn = PC->GetPawn().Get();
+        if (const AActor* Parent = Pawn->GetAttachParentActor(); Parent &&
+            (Parent->ActorHasTag(TEXT("CiudadBus")) || Parent->GetClass()->GetFName() == TEXT("BP_Traffic_TransMilenio_C")))
+            Pawn->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
+        if(auto* SavedCharacter=Cast<ACharacter>(Pawn)){
+            FHitResult Floor;
+            FCollisionQueryParams Query(SCENE_QUERY_STAT(RestoreTransmi),false,Pawn);
+            if(Pawn->GetWorld()->LineTraceSingleByChannel(Floor,Point+FVector(0,0,120),Point-FVector(0,0,130),ECC_Visibility,Query)
+                && Floor.GetComponent() && Floor.GetComponent()->ComponentHasTag(TEXT("TransmiFloor"))){
+                Point.Z=FMath::Max(Point.Z,Floor.ImpactPoint.Z+SavedCharacter->GetCapsuleComponent()->GetScaledCapsuleHalfHeight()+2.15);
+            }
+        }
         Pawn->SetActorLocationAndRotation(Point, FRotator(0., View.Yaw, 0.), false, nullptr, ETeleportType::ResetPhysics);
         if (auto* Character = Cast<ACharacter>(Pawn)) Character->GetCharacterMovement()->StopMovementImmediately();
         PC->SetControlRotation(View);
@@ -2228,6 +2480,24 @@ private:
         {
             NextSessionSnapshot = World->GetTimeSeconds() + 1.;
             StoreSession(*Map, PC, CityClock.Get());
+#if !UE_BUILD_SHIPPING
+            static const bool TransitSaveTest=FParse::Param(FCommandLine::Get(),TEXT("BogotaPlayerTransitSaveQA"));
+            static TWeakObjectPtr<UWorld> TransitSaveTested;
+            const AActor* Parent=PC->GetPawn()->GetAttachParentActor();
+            if (TransitSaveTest && TransitSaveTested.Get()!=World && World->GetTimeSeconds()>18. &&
+                Parent && Parent->GetClass()->GetFName()==TEXT("BP_Traffic_TransMilenio_C"))
+            {
+                TransitSaveTested=World;
+                const FVector Saved(ServiceValue(*Map,TEXT("SessionX"))/100.,
+                    ServiceValue(*Map,TEXT("SessionY"))/100.,ServiceValue(*Map,TEXT("SessionZ"))/100.);
+                const double Separation=FVector::Dist(Saved,PC->GetPawn()->GetActorLocation());
+                const bool SavedToSlot=SaveCurrentSession(PC,Core);
+                RestoreSession(*Map,PC,CityClock.Get());
+                UE_LOG(LogTemp,Display,TEXT("PlayerTransitSave saved=%d separation=%.0f restored=%d detached=%d"),
+                    SavedToSlot,Separation,PC->GetPawn()->GetActorLocation().Equals(Saved,1.),
+                    PC->GetPawn()->GetAttachParentActor()==nullptr);
+            }
+#endif
         }
     }
 
@@ -2251,7 +2521,8 @@ private:
 
     UObject* RescueSubsystem() const
     {
-        auto* World = Viewport.IsValid() ? Viewport->GetWorld() : nullptr;
+        auto* View = GEngine ? GEngine->GameViewport.Get() : nullptr;
+        auto* World = View ? View->GetWorld() : nullptr;
         auto* Type = FindObject<UClass>(nullptr, TEXT("/Script/BogotaRuntime.BogotaRobbery"));
         return World && Type ? World->GetSubsystemBase(Type) : nullptr;
     }
@@ -2292,7 +2563,12 @@ private:
     int32 ServicePayment(UObject* Core, int32 Index) const
     {
         const int32 Due = BillDue(Core, Index);
-        return Due == 0 && TutorialStep == 6 && TutorialBill(Core) == Index ? Bills[Index].Price : Due;
+        if (Due > 0) return Due;
+        auto Map = PaintMap(Core);
+        if (!Map) return 0;
+        const auto& Bill = Bills[Index];
+        const int32 CurrentCycle = ServiceValue(*Map, TEXT("ServiceClockMinutes")) / 1440 / Bill.PeriodDays;
+        return ServiceValue(*Map, Bill.Key) <= CurrentCycle ? Bill.Price : 0;
     }
 
     void PayService(int32 Index)
@@ -2309,7 +2585,7 @@ private:
         const bool bRescue = Index == UE_ARRAY_COUNT(Bills);
         const int32 Due = bRescue ? RescueQuote() : ServicePayment(Core, Index);
         const int32 Cash = Balance->GetPropertyValue_InContainer(Core);
-        if (Due <= 0) return;
+        if (bRescue ? !QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending")) : Due <= 0) return;
         if (Cash < Due)
         {
             ServiceStatus = FText::FromString(TEXT("Saldo insuficiente"));
@@ -2318,7 +2594,8 @@ private:
         if (bRescue)
         {
             Invoke(RescueSubsystem(), TEXT("PayServiceRescue"));
-            ServiceStatus = FText::FromString(RescueQuote() == 0 ? TEXT("Vehículo marcado en el mapa") : TEXT("No se pudo pagar el rescate"));
+            ServiceStatus = FText::FromString(!QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending"))
+                ? TEXT("Vehículo marcado en el mapa") : TEXT("No se pudo pagar el rescate"));
             return;
         }
         auto Map = PaintMap(Core);
@@ -2418,9 +2695,13 @@ private:
                  + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
                  [SNew(STextBlock).Font(SecondaryFont(10)).Text_Lambda([this, Index, bRescue, bSpecial, Due] {
                      const int32 Amount = Due();
+                     if (!bRescue && !bSpecial && Amount > 0 && BillDue(DeliveryFor(Controller.Get()), Index) == 0)
+                         return FText::FromString(FString::Printf(TEXT("Anticipo · %s"), *Pesos(Amount)));
                      if (Amount > 0) return FText::FromString(Pesos(Amount));
                      if (bSpecial) return FText::FromString(TEXT("Desbloqueados"));
-                     if (bRescue) return FText::FromString(Amount == 0 ? TEXT("Ubicaci\u00f3n marcada") : TEXT("Sin robo"));
+                     if (bRescue) return FText::FromString(Amount == 0
+                         ? (QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending")) ? TEXT("Gratis · Tutorial") : TEXT("Ubicación marcada"))
+                         : TEXT("Sin robo"));
                      auto Map = PaintMap(DeliveryFor(Controller.Get()));
                      if (!Map) return FText::GetEmpty();
                      const int32 Day = ServiceValue(*Map, TEXT("ServiceClockMinutes")) / 1440;
@@ -2433,7 +2714,7 @@ private:
                [SNew(SBox).WidthOverride(80).HeightOverride(30)
                 [SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(0)
                  .HAlign(HAlign_Fill).VAlign(VAlign_Fill)
-                 .IsEnabled_Lambda([Due] { return Due() > 0; })
+                 .IsEnabled_Lambda([this, Due, bRescue] { return bRescue ? QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending")) : Due() > 0; })
                  .OnClicked_Lambda([this, Index, bSpecial] {
                      if (bSpecial) PaySpecialService();
                      else PayService(Index);
@@ -2444,7 +2725,7 @@ private:
                          ? &TutorialPaymentBackground : &ButtonBackground;
                   }).HAlign(HAlign_Center).VAlign(VAlign_Center)
                   [SNew(STextBlock).Font(SecondaryFont(11)).ColorAndOpacity(FLinearColor::White)
-                   .Text(FText::FromString(TEXT("PAGAR")))]]]]]]];
+                   .Text_Lambda([bRescue, Due] { return FText::FromString(bRescue && Due() == 0 ? TEXT("RECUPERAR") : TEXT("PAGAR")); })]]]]]]];
         }
         return SNew(SBorder).BorderImage(&ListBackground).Padding(0)
             .Clipping(EWidgetClipping::ClipToBoundsAlways)
@@ -2678,14 +2959,29 @@ private:
             Map->RemovePair(&Key);
             Balance->SetPropertyValue_InContainer(Core, Cash);
         }
-        ApplySpecialOfferPremium(Core);
+        RefreshOfferRewards(Core);
         RefreshOrders();
     }
 
-    void TrackSpecialTimers(UObject* Core, UWorld* World)
+    struct FTimedOrder
     {
-        FocusedSpecialSeconds = INDEX_NONE;
-        if (!Core || (PremiumOffers.IsEmpty() && SpecialDeadlines.IsEmpty())) return;
+        double Started = 0.;
+        int32 Limit = 0;
+        int32 Maximum = 0;
+    };
+
+    static int32 OrderTimeLimit(double Meters, bool bSpecial)
+    {
+        return bSpecial ? FMath::Clamp(FMath::RoundToInt(100. + Meters / 4.), 120, 310)
+            : FMath::Clamp(FMath::RoundToInt(180. + Meters / 2.5), 210, 550);
+    }
+
+    static int32 MinimumReward(int32 Maximum) { return FMath::RoundToInt(Maximum * .65); }
+
+    void TrackOrderTimers(UObject* Core, UWorld* World)
+    {
+        FocusedOrderSeconds = INDEX_NONE;
+        if (!Core || bAtStartup || World->IsPaused()) return;
         const auto* Active = FindFProperty<FArrayProperty>(Core->GetClass(), TEXT("ActiveOrders"));
         const auto* ActiveType = Active ? CastField<FStructProperty>(Active->Inner) : nullptr;
         const auto* Focus = FindFProperty<FStructProperty>(Core->GetClass(), TEXT("Order"));
@@ -2694,6 +2990,14 @@ private:
         for (TFieldIterator<FStructProperty> It(ActiveType->Struct); It; ++It)
             if (It->Struct == Focus->Struct) { Nested = *It; break; }
         if (!Nested) return;
+        const FIntProperty* Reward = nullptr;
+        const FNumericProperty* Distance = nullptr;
+        for (TFieldIterator<FProperty> It(Focus->Struct); It; ++It)
+        {
+            if (It->GetName().StartsWith(TEXT("Reward"))) Reward = CastField<FIntProperty>(*It);
+            if (It->GetName().StartsWith(TEXT("DistanceMeters"))) Distance = CastField<FNumericProperty>(*It);
+        }
+        if (!Reward) return;
         auto* FocusData = Focus->ContainerPtrToValuePtr<void>(Core);
         const FGuid FocusID = OrderID(Focus->Struct, FocusData);
         const double Now = World->GetTimeSeconds();
@@ -2703,61 +3007,134 @@ private:
         {
             void* Data = Nested->ContainerPtrToValuePtr<void>(Entries.GetRawPtr(Index));
             const FGuid ID = OrderID(Nested->Struct, Data);
-            if (!PremiumOffers.Contains(ID) && !SpecialDeadlines.Contains(ID)) continue;
+            if (!ID.IsValid()) continue;
             Current.Add(ID);
-            const double Deadline = SpecialDeadlines.FindOrAdd(ID, Now + 300.0);
-            if (ID == FocusID) FocusedSpecialSeconds = FMath::Max(0, FMath::CeilToInt(Deadline - Now));
-            if (Deadline <= Now)
-                if (const auto* Base = SpecialBaseRewards.Find(ID))
-                    for (TFieldIterator<FIntProperty> It(Nested->Struct); It; ++It)
-                        if (It->GetName().StartsWith(TEXT("Reward")))
-                        {
-                            It->SetPropertyValue_InContainer(Data, *Base);
-                            if (ID == FocusID) It->SetPropertyValue_InContainer(FocusData, *Base);
-                            break;
-                        }
+            const double Meters = Distance && Distance->IsFloatingPoint()
+                ? Distance->GetFloatingPointPropertyValue(Distance->ContainerPtrToValuePtr<void>(Data)) : 0.;
+            const auto& Timer = OrderTimers.FindOrAdd(ID, FTimedOrder{Now,
+                OrderTimeLimit(Meters, SpecialBaseRewards.Contains(ID)), Reward->GetPropertyValue_InContainer(Data)});
+            const double Remaining = FMath::Clamp(Timer.Started + Timer.Limit - Now, 0., double(Timer.Limit));
+            const int32 Payment = Remaining > 0. ? FMath::RoundToInt(FMath::Lerp(
+                double(MinimumReward(Timer.Maximum)), double(Timer.Maximum), Remaining / Timer.Limit)) : 0;
+            Reward->SetPropertyValue_InContainer(Data, Payment);
+            if (ID == FocusID)
+            {
+                FocusedOrderSeconds = FMath::CeilToInt(Remaining);
+                FocusedOrderPayment = Payment;
+                Reward->SetPropertyValue_InContainer(FocusData, Payment);
+            }
         }
-        for (auto It = SpecialDeadlines.CreateIterator(); It; ++It)
+        for (auto It = OrderTimers.CreateIterator(); It; ++It)
             if (!Current.Contains(It.Key())) It.RemoveCurrent();
     }
 
-    void ApplySpecialOfferPremium(UObject* Core)
+    void RefreshOfferRewards(UObject* Core)
     {
         if (PremiumCore.Get() != Core)
         {
             PremiumCore = Core;
             PremiumOffers.Reset();
             SpecialBaseRewards.Reset();
-            SpecialDeadlines.Reset();
+            PlannedOffers.Reset();
+            ShopDestinationVisits.Reset();
+            OrderTimers.Reset();
         }
-        if (!HasSpecialAccess(Core)) return;
+        if (!Core) return;
+        const bool bSpecialAccess = HasSpecialAccess(Core);
         const auto* Offers = Core ? FindFProperty<FArrayProperty>(Core->GetClass(), TEXT("Offers")) : nullptr;
         const auto* OrderType = Offers ? CastField<FStructProperty>(Offers->Inner) : nullptr;
         if (!OrderType) return;
         FScriptArrayHelper Entries(Offers, Offers->ContainerPtrToValuePtr<void>(Core));
-        TSet<FGuid> Current;
+        TSet<FGuid> Present;
+        const auto* Routes = FindFProperty<FArrayProperty>(Core->GetClass(), TEXT("ResidentialRoutes"));
+        const auto* RouteType = Routes ? CastField<FStructProperty>(Routes->Inner) : nullptr;
+        const FNameProperty* Shop = nullptr;
+        const FStructProperty* Destination = nullptr;
+        const FTextProperty* Name = nullptr;
+        const FNumericProperty* Distance = nullptr;
+        const FIntProperty* Reward = nullptr;
+        for (TFieldIterator<FProperty> It(OrderType->Struct); It; ++It)
+        {
+            const FString Field = It->GetName();
+            if (Field.StartsWith(TEXT("StoreID"))) Shop = CastField<FNameProperty>(*It);
+            if (Field.StartsWith(TEXT("DropoffName"))) Name = CastField<FTextProperty>(*It);
+            if (Field == TEXT("Dropoff") || Field.StartsWith(TEXT("Dropoff_"))) Destination = CastField<FStructProperty>(*It);
+            if (Field.StartsWith(TEXT("DistanceMeters"))) Distance = CastField<FNumericProperty>(*It);
+            if (Field.StartsWith(TEXT("Reward"))) Reward = CastField<FIntProperty>(*It);
+        }
+        if (!Reward) return;
+        const bool bCanRoute = RouteType && RouteType->Struct == OrderType->Struct && Shop && Name &&
+            Destination && Destination->Struct == TBaseStructure<FVector>::Get() && Distance && Distance->IsFloatingPoint();
+        FScriptArrayHelper Options(bCanRoute ? Routes : Offers,
+            (bCanRoute ? Routes : Offers)->ContainerPtrToValuePtr<void>(Core));
         for (int32 Index = 0; Index < Entries.Num(); ++Index)
         {
             void* Entry = Entries.GetRawPtr(Index);
-            FGuid ID;
-            if (!IsSpecialOffer(OrderType->Struct, Entry, ID)) continue;
-            for (TFieldIterator<FIntProperty> It(OrderType->Struct); It; ++It)
+            const FGuid ID = OrderID(OrderType->Struct, Entry);
+            if (!ID.IsValid()) continue;
+            Present.Add(ID);
+            if (PlannedOffers.Contains(ID))
             {
-                if (!It->GetName().StartsWith(TEXT("Reward"))) continue;
-                const int32 Base = It->GetPropertyValue_InContainer(Entry);
-                if (Base <= 0) break;
-                Current.Add(ID);
-                if (!PremiumOffers.Contains(ID))
+                if (bSpecialAccess && !PremiumOffers.Contains(ID) && GetTypeHash(ID) % 8 == 0)
                 {
-                    SpecialBaseRewards.Add(ID, Base);
-                    It->SetPropertyValue_InContainer(Entry, static_cast<int32>(FMath::Min<int64>(MAX_int32, Base + (static_cast<int64>(Base) + 2) / 4)));
+                    const int32 NormalReward = Reward->GetPropertyValue_InContainer(Entry);
+                    PremiumOffers.Add(ID);
+                    SpecialBaseRewards.Add(ID, NormalReward);
+                    Reward->SetPropertyValue_InContainer(Entry, NormalReward * 7 / 4);
                 }
-                break;
+                continue;
             }
+            PlannedOffers.Add(ID);
+            int32 OriginalReward = Reward->GetPropertyValue_InContainer(Entry);
+            if (bCanRoute)
+            {
+                const FName Store = Shop->GetPropertyValue_InContainer(Entry);
+                const double OldDistance = Distance->GetFloatingPointPropertyValue(Distance->ContainerPtrToValuePtr<void>(Entry));
+                const double Maximum = ReadNumber(Core, TEXT("Vehicle"), 0) == 1 ? 900. : 620.;
+                const void* Best = nullptr;
+                FIntPoint BestZone = FIntPoint::ZeroValue;
+                int32 BestVisits = MAX_int32;
+                int32 Ties = 0;
+                for (int32 RouteIndex = 0; RouteIndex < Options.Num(); ++RouteIndex)
+                {
+                    const void* Route = Options.GetRawPtr(RouteIndex);
+                    if (Shop->GetPropertyValue_InContainer(Route) != Store) continue;
+                    const double Meters = Distance->GetFloatingPointPropertyValue(Distance->ContainerPtrToValuePtr<void>(Route));
+                    if (Meters < 100. || Meters > FMath::Max(Maximum, OldDistance)) continue;
+                    const FVector& Point = *Destination->ContainerPtrToValuePtr<FVector>(Route);
+                    const FIntPoint Zone(FMath::FloorToInt(Point.X / 17000.), FMath::FloorToInt(Point.Y / 17000.));
+                    const int32 Visits = ShopDestinationVisits.FindRef(Zone);
+                    if (Visits > BestVisits || (Visits == BestVisits && FMath::RandHelper(++Ties) != 0)) continue;
+                    if (Visits < BestVisits) Ties = 1;
+                    Best = Route;
+                    BestZone = Zone;
+                    BestVisits = Visits;
+                }
+                if (Best)
+                {
+                    ++ShopDestinationVisits.FindOrAdd(BestZone);
+                    Destination->CopyCompleteValue_InContainer(Entry, Best);
+                    Name->CopyCompleteValue_InContainer(Entry, Best);
+                    Distance->CopyCompleteValue_InContainer(Entry, Best);
+                    const double NewDistance = Distance->GetFloatingPointPropertyValue(Distance->ContainerPtrToValuePtr<void>(Entry));
+                    OriginalReward = FMath::Clamp(OriginalReward + FMath::RoundToInt((NewDistance - OldDistance) * 37.), 6500, 52000);
+                }
+            }
+            const int32 NormalReward = FMath::Clamp(FMath::RoundToInt(OriginalReward * 1.28), 14000, 65000);
+            const bool bSpecial = bSpecialAccess && GetTypeHash(ID) % 8 == 0;
+            if (bSpecial)
+            {
+                PremiumOffers.Add(ID);
+                SpecialBaseRewards.Add(ID, NormalReward);
+            }
+            Reward->SetPropertyValue_InContainer(Entry, bSpecial ? NormalReward * 7 / 4 : NormalReward);
         }
-        PremiumOffers = MoveTemp(Current);
+        for (auto It = PlannedOffers.CreateIterator(); It; ++It)
+            if (!Present.Contains(*It)) It.RemoveCurrent();
+        for (auto It = PremiumOffers.CreateIterator(); It; ++It)
+            if (!Present.Contains(*It)) It.RemoveCurrent();
         for (auto It = SpecialBaseRewards.CreateIterator(); It; ++It)
-            if (!PremiumOffers.Contains(It.Key()) && !SpecialDeadlines.Contains(It.Key())) It.RemoveCurrent();
+            if (!PremiumOffers.Contains(It.Key()) && !OrderTimers.Contains(It.Key())) It.RemoveCurrent();
     }
 
     TSharedRef<SWidget> OrderDetails(const FString& Entry)
@@ -2846,8 +3223,9 @@ private:
         Core->ProcessEvent(Purchase, Args.GetStructMemory());
     }
 
-    TArray<FString> ActiveOrderLabels(UObject* Core) const
+    TArray<FString> ActiveOrderLabels(UObject* Core, int32* FocusedIndex = nullptr) const
     {
+        if (FocusedIndex) *FocusedIndex = INDEX_NONE;
         TArray<FString> Labels;
         const auto* Active = Core ? FindFProperty<FArrayProperty>(Core->GetClass(), TEXT("ActiveOrders")) : nullptr;
         const auto* Type = Active ? CastField<FStructProperty>(Active->Inner) : nullptr;
@@ -2871,6 +3249,7 @@ private:
         {
             const void* Data = Nested->ContainerPtrToValuePtr<void>(Entries.GetRawPtr(Index));
             const bool bSelected = OrderID(Nested->Struct, Data) == Selected;
+            if (bSelected && FocusedIndex) *FocusedIndex = Index;
             Labels.Add(FString::Printf(TEXT("%d. %s%s\n%s"), Index + 1,
                 Pickup ? *Pickup->GetPropertyValue_InContainer(Data).ToString() : TEXT("Pedido"),
                 bSelected ? TEXT(" · EN RUTA") : TEXT(""),
@@ -2920,7 +3299,8 @@ private:
                 }
                 FGuid ID;
                 const bool bSpecial = IsSpecialOffer(OrderType->Struct, Entry, ID) && PremiumOffers.Contains(ID);
-                Rows.Add(FString::Printf(TEXT("%s\n%s\n%.1f km%s"), *Pickup, *Pesos(Reward), Meters / 1000.,
+                Rows.Add(FString::Printf(TEXT("%s\n%s – %s\n%.1f km · %d min%s"), *Pickup, *Pesos(MinimumReward(Reward)),
+                    *Pesos(Reward), Meters / 1000., FMath::DivideAndRoundUp(OrderTimeLimit(Meters, bSpecial), 60),
                     bSpecial ? TEXT("\nEspecial") : TEXT("")));
             }
         }
@@ -3030,10 +3410,11 @@ private:
 
     const FSlateBrush* FullMapArt()
     {
-        if (!FullMapBrush.GetResourceObject())
+        if (!FullMapTexture.IsValid())
         {
-            auto* Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Polish20261102/T_Mapa.T_Mapa"));
-            FullMapBrush.SetResourceObject(Texture);
+            // Both map brushes live across world travel. Keep their texture reachable during GC.
+            FullMapTexture.Reset(LoadObject<UTexture2D>(nullptr, TEXT("/Game/Polish20261102/T_Mapa.T_Mapa")));
+            FullMapBrush.SetResourceObject(FullMapTexture.Get());
             FullMapBrush.DrawAs = ESlateBrushDrawType::Image;
         }
         return &FullMapBrush;
@@ -3062,10 +3443,236 @@ private:
         Show(Page);
     }
 
+    struct FRumbafyTrack { const TCHAR* Title; const TCHAR* Artist; };
+    static constexpr FRumbafyTrack RumbafyTracks[] = {
+        {TEXT("Almas de Barrio"), TEXT("BOMBO & CLAP")},
+        {TEXT("Afuera"), TEXT("Caifanes")},
+        {TEXT("Gaminart"), TEXT("Crack Family")},
+        {TEXT("Creepers vs Zombies"), TEXT("")},
+        {TEXT("El Beeper"), TEXT("Oro Sólido")},
+        {TEXT("EOO"), TEXT("Bad Bunny")},
+        {TEXT("Mal Bicho"), TEXT("Los Fabulosos Cadillacs")},
+        {TEXT("Matador"), TEXT("Los Fabulosos Cadillacs")},
+        {TEXT("Medallo Bullies"), TEXT("Oblivion’s Mighty Trash")},
+        {TEXT("Dracula"), TEXT("Tame Impala")}
+    };
+
+    FString RumbafyAsset() const { return FString::Printf(TEXT("Rumbafy/%02d"), RumbafyTrack + 1); }
+
+    void StopRumbafy()
+    {
+        if (IFMODStudioModule::IsAvailable())
+        {
+            if (RumbafyChannel) RumbafyChannel->stop();
+            if (RumbafySound) RumbafySound->release();
+        }
+        RumbafyChannel = nullptr;
+        RumbafySound = nullptr;
+        RumbafyDuration = 0;
+    }
+
+    void PlayRumbafy(int32 Index)
+    {
+        StopRumbafy();
+        RumbafyTrack = (Index + UE_ARRAY_COUNT(RumbafyTracks)) % UE_ARRAY_COUNT(RumbafyTracks);
+        bRumbafyPaused = false;
+        RumbafyStatus.Reset();
+        auto Plugin = IPluginManager::Get().FindPlugin(TEXT("BogotaPhonePreview"));
+        auto* Studio = IFMODStudioModule::IsAvailable()
+            ? IFMODStudioModule::Get().GetStudioSystem(EFMODSystemContext::Runtime) : nullptr;
+        FMOD::System* Audio = nullptr;
+        if (!Plugin || !Studio || Studio->getCoreSystem(&Audio) != FMOD_OK || !Audio)
+        {
+            RumbafyStatus = TEXT("Audio no disponible");
+            return;
+        }
+        const FString File = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Resources") / (RumbafyAsset() + TEXT(".mp3")));
+        if (Audio->createStream(TCHAR_TO_UTF8(*File), FMOD_2D | FMOD_LOOP_OFF, nullptr, &RumbafySound) != FMOD_OK ||
+            RumbafySound->getLength(&RumbafyDuration, FMOD_TIMEUNIT_MS) != FMOD_OK ||
+            Audio->playSound(RumbafySound, nullptr, true, &RumbafyChannel) != FMOD_OK)
+        {
+            StopRumbafy();
+            RumbafyStatus = TEXT("No se pudo reproducir esta canción");
+            return;
+        }
+        RumbafyChannel->setVolume(bRumbafyMuted ? 0.f : AudioLevels[0] * AudioLevels[3] * RumbafyVolume);
+        RumbafyChannel->setPaused(false);
+    }
+
+    uint32 RumbafyPosition() const
+    {
+        uint32 Position = 0;
+        if (RumbafyChannel) RumbafyChannel->getPosition(&Position, FMOD_TIMEUNIT_MS);
+        return Position;
+    }
+
+    void UpdateRumbafy(UWorld* World)
+    {
+        if (!RumbafyChannel) return;
+        if ((RumbafyWorld.IsValid() && RumbafyWorld.Get() != World) || bAtStartup)
+        {
+            StopRumbafy();
+            return;
+        }
+        RumbafyWorld = World;
+        bool bPlaying = false;
+        if (RumbafyChannel->isPlaying(&bPlaying) != FMOD_OK || !bPlaying)
+        {
+            if (RumbafyRepeat == 1) PlayRumbafy(RumbafyTrack);
+            else if (RumbafyRepeat == 2 || RumbafyTrack + 1 < UE_ARRAY_COUNT(RumbafyTracks)) PlayRumbafy(RumbafyTrack + 1);
+            else StopRumbafy();
+            return;
+        }
+        RumbafyChannel->setPaused(bRumbafyPaused || World->IsPaused());
+        RumbafyChannel->setVolume(bRumbafyMuted ? 0.f : AudioLevels[0] * AudioLevels[3] * RumbafyVolume);
+    }
+
+    void AddRumbafy(SConstraintCanvas& Canvas)
+    {
+        static const FSlateColorBrush AlbumMat(FLinearColor::FromSRGBColor(FColor(8,25,36)));
+        if (const auto* Track = Art(TEXT("RumbafyBarra")))
+            if (const auto* Cursor = Art(TEXT("RumbafyCursor")))
+            {
+                FSlateBrush Thumb = *Cursor;
+                Thumb.ImageSize = FVector2D(15, 15);
+                RumbafySeekStyle.SetNormalBarImage(*Track).SetHoveredBarImage(*Track).SetDisabledBarImage(*Track)
+                    .SetNormalThumbImage(Thumb).SetHoveredThumbImage(Thumb).SetDisabledThumbImage(Thumb)
+                    .SetBarThickness(9.f);
+                Thumb.ImageSize = FVector2D(11, 11);
+                RumbafyVolumeStyle = RumbafySeekStyle;
+                RumbafyVolumeStyle.SetNormalThumbImage(Thumb).SetHoveredThumbImage(Thumb).SetDisabledThumbImage(Thumb)
+                    .SetBarThickness(6.f);
+            }
+
+        auto Add = [&](float X, float Y, float W, float H, const TSharedRef<SWidget>& Widget)
+        {
+            Canvas.AddSlot().Alignment(FVector2D::ZeroVector).Offset(FMargin(X,Y,W,H)).ZOrder(3)[Widget];
+        };
+        const FLinearColor Secondary = FLinearColor::FromSRGBColor(FColor(183,201,216));
+        Add(24, 103, 304, 433, SNew(SImage).Image(Art(TEXT("RumbafyPanel"))).Visibility(EVisibility::HitTestInvisible));
+        Add(82, 124, 188, 188, SNew(SBorder).BorderImage(&AlbumMat).Padding(4)
+            [SNew(SScaleBox).Stretch(EStretch::ScaleToFit)
+             [SNew(SImage).Image_Lambda([this] { return Art(RumbafyAsset()); })]]);
+        Add(38, 320, 276, 27, SNew(SScaleBox).Stretch(EStretch::ScaleToFit).StretchDirection(EStretchDirection::DownOnly)
+            [SNew(STextBlock).Font(SecondaryFont(17)).Justification(ETextJustify::Center).Text_Lambda([this] {
+                return FText::FromString(RumbafyTracks[RumbafyTrack].Title);
+            })]);
+        Add(40, 349, 272, 19, SNew(SScaleBox).Stretch(EStretch::ScaleToFit).StretchDirection(EStretchDirection::DownOnly)
+            [SNew(STextBlock).Font(SecondaryFont(11)).ColorAndOpacity(Secondary).Justification(ETextJustify::Center)
+             .Text_Lambda([this] {
+                 return FText::FromString(RumbafyStatus.IsEmpty() ? FString(RumbafyTracks[RumbafyTrack].Artist) : RumbafyStatus);
+             })]);
+
+        Add(52, 373, 248, 22, SNew(SSlider).Style(&RumbafySeekStyle).IndentHandle(false)
+            .ToolTipText(FText::FromString(TEXT("Posición de la pista")))
+            .IsEnabled_Lambda([this] { return RumbafyDuration > 0; })
+            .Value_Lambda([this] { return RumbafyDuration ? FMath::Clamp(float(RumbafyPosition()) / RumbafyDuration, 0.f, 1.f) : 0.f; })
+            .OnValueChanged_Lambda([this](float Value) {
+                if (RumbafyChannel && RumbafyDuration > 1)
+                    RumbafyChannel->setPosition(FMath::RoundToInt(Value * (RumbafyDuration - 1)), FMOD_TIMEUNIT_MS);
+            }));
+        for (bool bDuration : {false,true})
+            Add(bDuration ? 239.f : 54.f, 396, 58, 18,
+                SNew(STextBlock).Font(SecondaryFont(9)).ColorAndOpacity(Secondary)
+                .Justification(bDuration ? ETextJustify::Right : ETextJustify::Left).Text_Lambda([this,bDuration] {
+                    const uint32 Seconds = (bDuration ? RumbafyDuration : RumbafyPosition()) / 1000;
+                    return FText::FromString(FString::Printf(TEXT("%u:%02u"), Seconds / 60, Seconds % 60));
+                }));
+
+        for (int32 Direction : {-1, 1})
+        {
+            const TCHAR* Label = Direction < 0 ? TEXT("Pista anterior") : TEXT("Pista siguiente");
+            Add(Direction < 0 ? 91.f : 215.f, 421, 46, 52,
+                SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(0)
+                .HAlign(HAlign_Center).VAlign(VAlign_Center).ToolTipText(FText::FromString(Label))
+                .OnClicked_Lambda([this, Direction] {
+                    PlayRumbafy(RumbafyTrack + Direction);
+                    return FReply::Handled();
+                })
+                [SNew(SBox).WidthOverride(19).HeightOverride(24)
+                 [SNew(SImage).Image(Art(Direction < 0 ? TEXT("RumbafyAnterior") : TEXT("RumbafySiguiente")))]]);
+        }
+        Add(144, 415, 64, 64, SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(0)
+            .HAlign(HAlign_Fill).VAlign(VAlign_Fill)
+            .ToolTipText(FText::FromString(TEXT("Reproducir o pausar")))
+            .OnClicked_Lambda([this] {
+                if (RumbafyChannel) bRumbafyPaused = !bRumbafyPaused;
+                else PlayRumbafy(RumbafyTrack);
+                return FReply::Handled();
+            })
+            [SNew(SImage).Image_Lambda([this] {
+                return Art(RumbafyChannel && !bRumbafyPaused ? TEXT("RumbafyPausa") : TEXT("RumbafyPlay"));
+            })]);
+
+        Add(43, 421, 43, 52, SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(0)
+            .HAlign(HAlign_Center).VAlign(VAlign_Center)
+            .ToolTipText_Lambda([this] {
+                return FText::FromString(RumbafyRepeat == 1 ? TEXT("Repetir pista") :
+                    RumbafyRepeat == 2 ? TEXT("Repetir lista") : TEXT("Sin repetir"));
+            })
+            .OnClicked_Lambda([this] {
+                RumbafyRepeat = (RumbafyRepeat + 1) % 3;
+                return FReply::Handled();
+            })
+            [SNew(SBox).WidthOverride(25).HeightOverride(25)
+             [SNew(SImage).Image_Lambda([this] {
+                 switch (RumbafyRepeat)
+                 {
+                 case 1: return Art(TEXT("RumbafyRepetirUna"));
+                 case 2: return Art(TEXT("RumbafyRepetirLista"));
+                 default: return Art(TEXT("RumbafyRepetirApagado"));
+                 }
+             })]]);
+        Add(34, 112, 40, 168, SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight()
+             [SNew(SBox).HeightOverride(34)
+              [SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder").ContentPadding(0)
+               .HAlign(HAlign_Center).VAlign(VAlign_Center)
+               .ToolTipText(FText::FromString(TEXT("Controles de volumen")))
+               .OnClicked_Lambda([this] {
+                   bRumbafyVolumeOpen = !bRumbafyVolumeOpen;
+                   return FReply::Handled();
+               })
+               [SNew(SBox).WidthOverride(25).HeightOverride(25)
+                [SNew(SImage).Image_Lambda([this] { return RumbafySpeakerArt(); })]]]]
+            + SVerticalBox::Slot().FillHeight(1).Padding(2,1)
+             [SNew(SSlider).Style(&RumbafyVolumeStyle)
+              .Orientation(Orient_Vertical).IndentHandle(false)
+              .Visibility_Lambda([this] { return bRumbafyVolumeOpen ? EVisibility::Visible : EVisibility::Collapsed; })
+              .ToolTipText(FText::FromString(TEXT("Volumen de Rumbafy")))
+              .Value_Lambda([this] { return bRumbafyMuted ? 0.f : RumbafyVolume; })
+              .OnValueChanged_Lambda([this](float Value) {
+                  RumbafyVolume = Value;
+                  bRumbafyMuted = false;
+              })]);
+        Add(123, 484, 106, 36, SNew(SButton).ButtonStyle(FCoreStyle::Get(), "NoBorder")
+            .ContentPadding(0).HAlign(HAlign_Center).VAlign(VAlign_Center)
+            .Visibility_Lambda([this] { return bRumbafyVolumeOpen ? EVisibility::Visible : EVisibility::Collapsed; })
+            .OnClicked_Lambda([this] {
+                if (RumbafyVolume <= 0.f)
+                {
+                    RumbafyVolume = .7f;
+                    bRumbafyMuted = false;
+                }
+                else bRumbafyMuted = !bRumbafyMuted;
+                return FReply::Handled();
+            })
+            [SNew(STextBlock).Font(SecondaryFont(10)).ColorAndOpacity(Secondary)
+             .Text_Lambda([this] {
+                 return FText::FromString(bRumbafyMuted || RumbafyVolume <= 0.f ? TEXT("Activar") : TEXT("Silenciar"));
+             })]);
+    }
+
+    const FSlateBrush* RumbafySpeakerArt()
+    {
+        return Art(bRumbafyMuted || RumbafyVolume <= 0.f ? TEXT("RumbafySilencio") : TEXT("RumbafyVolumen"));
+    }
+
     int32 PhoneTutorialTarget(const FString& Page) const
     {
         if (Page == TEXT("Inicio") && TutorialStep == 1) return 75;
-        if (Page == TEXT("Inicio") && TutorialStep == 6) return 260;
+        if (Page == TEXT("Inicio") && (TutorialStep == 6 || RescueLesson()
+            || QueryBool(RescueSubsystem(), TEXT("IsServiceRescuePending")))) return 260;
         return INDEX_NONE;
     }
 
@@ -3101,6 +3708,8 @@ private:
         auto Canvas = SNew(SConstraintCanvas);
         Canvas->AddSlot().Alignment(FVector2D::ZeroVector).Offset(FMargin(0, 0, Width, Height))[SNew(SImage).Image(Art(Map ? FString(TEXT("MapaVertical")) : LayeredGarage ? Page + TEXT("Fondo") : Page)).Visibility(EVisibility::HitTestInvisible)];
 
+        bRumbafyVolumeOpen = false;
+        if (Page == TEXT("Musica")) AddRumbafy(*Canvas);
         const FString List = Page + TEXT("Lista");
         if (Page == TEXT("Servicios"))
         {
@@ -3323,6 +3932,11 @@ private:
                       [SNew(STextBlock).Font(SecondaryFont(10)).Text(FText::FromString(Periods[Period]))]]];
             }
             Value(49, 174, 122, 42, [this] { return FText::AsNumber(Summary.Count); });
+            static const FSlateColorBrush NetLabel(FLinearColor::FromSRGBColor(FColor(121,82,158)));
+            Stats->AddSlot().Alignment(FVector2D::ZeroVector)
+                .Offset(FMargin(198 * Scale, 136 * Scale, 117 * Scale, 21 * Scale)).ZOrder(1)
+                [SNew(SBorder).BorderImage(&NetLabel).Padding(0).HAlign(HAlign_Center).VAlign(VAlign_Center)
+                 [SNew(STextBlock).Font(SecondaryFont(9)).Text(FText::FromString(TEXT("Ganancia neta")))]];
             Value(197, 174, 120, 42, [this] {
                 return FText::FromString(Pesos(Summary.Money));
             });
@@ -3358,6 +3972,7 @@ private:
             {
                 static const FSlateColorBrush Gold(FLinearColor(.93f,.53f,.09f));
                 static const FSlateColorBrush Teal(FLinearColor(.18f,.67f,.57f));
+                static const FSlateColorBrush Loss(FLinearColor(.92f,.24f,.23f));
                 const float X = Chart == 0 ? 60.f : 285.f;
                 for (int32 Day = 0; Day < 7; ++Day)
                     Stats->AddSlot().Alignment(FVector2D::ZeroVector)
@@ -3365,10 +3980,12 @@ private:
                         {
                             const double* Series = Chart == 0 ? Summary.MoneyByDay : Summary.MetersByDay;
                             double Peak = 0;
-                            for (int32 Index = 0; Index < 7; ++Index) Peak = FMath::Max(Peak, Series[Index]);
-                            const float Height = Peak > 0 ? 100 * Series[Day] / Peak : 0;
+                            for (int32 Index = 0; Index < 7; ++Index) Peak = FMath::Max(Peak, FMath::Abs(Series[Index]));
+                            const float Height = Peak > 0 ? 100 * FMath::Abs(Series[Day]) / Peak : 0;
                             return FMargin((X + Day * 27) * Scale, (648 - Height - 76) * Scale, 18 * Scale, Height * Scale);
-                        }).ZOrder(2)[SNew(SImage).Image(Chart == 0 ? &Gold : &Teal)];
+                        }).ZOrder(2)[SNew(SImage).Image_Lambda([this, Chart, Day] {
+                            return Chart != 0 ? &Teal : Summary.MoneyByDay[Day] < 0 ? &Loss : &Gold;
+                        })];
                 Value(X, 653, 175, 18, [this] { return FText::FromString(StatsPeriod == 0 ? TEXT("Hoy") : TEXT("Últimos 7 días")); });
             }
             Canvas->AddSlot().Alignment(FVector2D::ZeroVector).Offset(FMargin(24, 101, 304, 434)).ZOrder(3)
@@ -3424,13 +4041,15 @@ private:
                 [SNew(SScaleBox).Stretch(EStretch::ScaleToFit).StretchDirection(EStretchDirection::DownOnly)
                  .HAlign(HAlign_Left).VAlign(VAlign_Center)
                  [SNew(STextBlock).Font(SecondaryFont(18)).Text_Lambda([this]() { return LiveBalance(); })]];
-            static const FSlateColorBrush Occupied(FLinearColor(.95f,.52f,.08f));
-            for (int32 I=0; I<7; ++I)
-                Canvas->AddSlot().Alignment(FVector2D::ZeroVector).Offset(FMargin(231+12*I, HeaderY+4, 10, 10)).ZOrder(2)
-                [SNew(SImage).Image(&Occupied).Visibility_Lambda([this,I]() {
-                    return I < CountItems(DeliveryFor(Controller.Get()),TEXT("ActiveOrders"))
-                        ? EVisibility::HitTestInvisible : EVisibility::Hidden;
-                })];
+            for (int32 I = 0; I < 5; ++I)
+                Canvas->AddSlot().Alignment(FVector2D::ZeroVector).Offset(FMargin(231 + 17 * I, HeaderY + 3, 14, 14)).ZOrder(2)
+                [SNew(SImage).Image_Lambda([this, I] {
+                    const bool bOccupied = I < CountItems(DeliveryFor(Controller.Get()), TEXT("ActiveOrders"));
+                    return Art(bOccupied ? TEXT("BolsaOcupada") : TEXT("BolsaDisponible"));
+                 })
+                 .Visibility_Lambda([this, I] {
+                     return I < OrderCapacity(DeliveryFor(Controller.Get())) ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+                 })];
         }
 
         auto Hit = [&](float X, float Y, float W, float H, const TCHAR* Destination)
@@ -3488,24 +4107,49 @@ private:
                            return FReply::Unhandled();
                        if (bMapDragged) return FReply::Handled().ReleaseMouseCapture();
                        auto* Core = DeliveryFor(Controller.Get());
-                       auto* Function = Core ? Core->FindFunction(TEXT("SetWaypoint")) : nullptr;
-                       auto* Location = Function ? FindFProperty<FStructProperty>(Function, TEXT("Location")) : nullptr;
+                       const auto* Location = Core ? FindFProperty<FStructProperty>(Core->GetClass(), TEXT("Waypoint")) : nullptr;
+                       const auto* Enabled = Core ? FindFProperty<FBoolProperty>(Core->GetClass(), TEXT("HasWaypoint")) : nullptr;
                        const auto Size = Geometry.GetLocalSize();
-                       if (!Location || Location->Struct != TBaseStructure<FVector>::Get() || Size.IsNearlyZero())
+                       if (!Location || !Enabled || Location->Struct != TBaseStructure<FVector>::Get() || Size.IsNearlyZero())
                            return FReply::Handled().ReleaseMouseCapture();
                        const FVector2D Center(.5,.5);
                        const FVector2D Point = Center + (Geometry.AbsoluteToLocal(Event.GetScreenSpacePosition()) / Size - Center - MapPan) / MapZoom;
-                       FStructOnScope Args(Function);
-                       *Location->ContainerPtrToValuePtr<FVector>(Args.GetStructMemory()) =
-                           FVector((.5 - Point.Y) * CityMapSpan, (Point.X - .5) * CityMapSpan, 0.);
-                       Core->ProcessEvent(Function, Args.GetStructMemory());
+                       *Location->ContainerPtrToValuePtr<FVector>(Core) = FVector(
+                           FMath::Clamp(.5 - Point.Y, -.5, .5) * CityMapSpan,
+                           FMath::Clamp(Point.X - .5, -.5, .5) * CityMapSpan, 0.);
+                       Enabled->SetPropertyValue_InContainer(Core, true);
+                       Invoke(Core, TEXT("Changed"));
                        return FReply::Handled().ReleaseMouseCapture();
                    })
-                   [SNew(SImage).Image(FullMapArt())
+                   [SNew(SOverlay)
+                    + SOverlay::Slot()[SNew(SImage).Image(FullMapArt())
                     .RenderTransformPivot(FVector2D(.5,.5))
                     .RenderTransform_Lambda([this] {
                         return TOptional<FSlateRenderTransform>(FSlateRenderTransform(MapZoom, MapPan * FVector2D(292,354)));
-                    })]]];
+                    })]
+                    + SOverlay::Slot()[SNew(SStreetMinimap).Visibility(EVisibility::HitTestInvisible)
+                     .PaintMap([this](const FGeometry& Geo, FSlateWindowElementList& Out, int32 Layer) {
+                         return PaintFullMap(Geo, Out, Layer);
+                     })]]]];
+            ActiveOrderLabels(DeliveryFor(Controller.Get()), &MapSelectedOrder);
+            auto MapOrders = SNew(SHorizontalBox);
+            Canvas->AddSlot().Alignment(FVector2D::ZeroVector).Offset(FMargin(30,94,292,27)).ZOrder(6)[MapOrders];
+            for (int32 Index = 0; Index < 5; ++Index)
+                MapOrders->AddSlot().FillWidth(1).Padding(1,0)
+                [SNew(SButton).ContentPadding(2)
+                 .ButtonColorAndOpacity_Lambda([this, Index] {
+                     return Index == MapSelectedOrder ? FLinearColor(.17f,.68f,.87f) : FLinearColor::White;
+                 })
+                 .Visibility_Lambda([this, Index] {
+                     return Index < CountItems(DeliveryFor(Controller.Get()), TEXT("ActiveOrders"))
+                        ? EVisibility::Visible : EVisibility::Collapsed;
+                 })
+                 .OnClicked_Lambda([this, Index] {
+                     if (SelectOrder(DeliveryFor(Controller.Get()), TEXT("SelectActiveOrder"), Index))
+                         MapSelectedOrder = Index;
+                     return FReply::Handled();
+                 })
+                 [SNew(STextBlock).Font(SecondaryFont(10)).Text(FText::FromString(FString::Printf(TEXT("Pedido %d"), Index + 1)))]];
             static const FSlateColorBrush WaypointInk(FLinearColor(.04f,.09f,.11f));
             static const FSlateColorBrush WaypointFill(FLinearColor(1.f,.45f,.06f));
             Canvas->AddSlot().Alignment(FVector2D(.5,.5)).AutoSize(true).ZOrder(5)
@@ -3678,6 +4322,7 @@ private:
              ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })];
 
         const bool bServicePage = Page == TEXT("Servicios");
+        const bool bMusicPage = Page == TEXT("Musica");
         Overlay = SNew(SOverlay)
         + SOverlay::Slot().Padding(18.f)
         [SNew(SScaleBox).Stretch(EStretch::ScaleToFit).StretchDirection(EStretchDirection::Both)
@@ -3686,8 +4331,8 @@ private:
           [SNew(SBox).WidthOverride(Width).HeightOverride(Height)[Canvas]]
           + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(18,0,0,0)
           [SNew(SBox).WidthOverride(386)
-           .Visibility_Lambda([this] {
-               return bGarageTutorialVisible || TutorialStep == 1 || TutorialStep == 6
+           .Visibility_Lambda([this, bMusicPage] {
+               return !bMusicPage && (bGarageTutorialVisible || TutorialStep == 1 || TutorialStep == 6 || RescueLesson())
                    ? EVisibility::Visible : EVisibility::Collapsed;
            })
            [SNew(SOverlay)
@@ -3704,7 +4349,11 @@ private:
               .Text_Lambda([this, bServicePage] {
                   if (bGarageTutorialVisible)
                       return FText::FromString(TEXT("En Cicla o Moto compra mejoras en orden. Cada una suma 10 % a la velocidad, aceleración y frenado. En Carga amplías lo que puedes llevar."));
-                  if (bServicePage && TutorialStep == 6)
+                  if (TutorialStep == 1 && !RescueLesson())
+                      return FText::FromString(CurrentPhonePage == TEXT("Pedidos")
+                          ? TEXT("Mantén pulsado ACEPTAR en la oferta que prefieras.")
+                          : TEXT("Entra a Pedidos para elegir una entrega."));
+                  if (bServicePage && TutorialStep == 6 && !RescueLesson())
                   {
                       auto* Data = DeliveryFor(Controller.Get());
                       const int32 Index = TutorialBill(Data);
@@ -3728,6 +4377,7 @@ private:
         UE_LOG(LogTemp, Display, TEXT("Phone UI preview: %s"), *Page);
     }
 
+    TWeakObjectPtr<UWorld> ReloadingWorld;
     TWeakObjectPtr<UGameViewportClient> RouteViewport;
     TWeakObjectPtr<APlayerController> RouteController;
     TWeakObjectPtr<AHUD> OldHUD;
@@ -3745,13 +4395,18 @@ private:
     double ChecklistDeliveryUntil = 0;
     bool bChecklistDelivered = false;
     int32 RouteAction = 0;
+    bool bCanUseAction = false;
+    bool bActionCheckout = false;
     TOptional<FVector2D> ActionPosition;
     TWeakObjectPtr<UObject> StatsCore;
     TWeakObjectPtr<UObject> PremiumCore;
     TSet<FGuid> PremiumOffers;
-    TMap<FGuid, double> SpecialDeadlines;
+    TSet<FGuid> PlannedOffers;
+    TMap<FIntPoint, int32> ShopDestinationVisits;
+    TMap<FGuid, FTimedOrder> OrderTimers;
     TMap<FGuid, int32> SpecialBaseRewards;
-    int32 FocusedSpecialSeconds = INDEX_NONE;
+    int32 FocusedOrderSeconds = INDEX_NONE;
+    int32 FocusedOrderPayment = 0;
     int32 PreviousActive = 0;
     int32 PreviousBalance = 0;
     bool bPreviousDeveloper = false;
@@ -3784,7 +4439,7 @@ private:
     TWeakObjectPtr<APlayerController> PauseController;
     FText PauseStatus;
     FString CurrentPhonePage;
-    bool bMotorcycleLamp = false;
+    bool bMotorcycleLamp = true;
     TWeakObjectPtr<USpotLightComponent> MotorcycleLamp;
     TWeakObjectPtr<AActor> ParkedMapVehicle;
     FVector ParkedMapLocation = FVector::ZeroVector;
@@ -3801,7 +4456,7 @@ private:
     TSharedPtr<SWidget> LoadingCover;
     TWeakObjectPtr<UWorld> StartupWorld;
     TWeakObjectPtr<AActor> StartupPreparation;
-    double StartupWaitStarted = 0.;
+    double StartupWaitStarted = 0., ReadySince = 0.;
     bool bStartupShown = false;
     bool bAtStartup = false;
     bool bStartupVideo = false;
@@ -3815,6 +4470,21 @@ private:
     int32 TutorialDeliveries = 0;
     bool bTutorialDrifted = false;
     int32 TutorialStep = INDEX_NONE;
+    TOptional<FVector> TutorialWalkOrigin;
+    double TutorialRunHintUntil = 0.;
+    FSliderStyle RumbafySeekStyle = FCoreStyle::Get().GetWidgetStyle<FSliderStyle>("Slider");
+    FSliderStyle RumbafyVolumeStyle = FCoreStyle::Get().GetWidgetStyle<FSliderStyle>("Slider");
+    FMOD::Sound* RumbafySound = nullptr;
+    FMOD::Channel* RumbafyChannel = nullptr;
+    TWeakObjectPtr<UWorld> RumbafyWorld;
+    FString RumbafyStatus;
+    uint32 RumbafyDuration = 0;
+    int32 RumbafyTrack = 0;
+    int32 RumbafyRepeat = 0;
+    float RumbafyVolume = .7f;
+    bool bRumbafyPaused = false;
+    bool bRumbafyMuted = false;
+    bool bRumbafyVolumeOpen = false;
     float AudioLevels[5] = {1.f, 1.f, 1.f, 1.f, 1.f};
     double NextAudioScan = 0.;
     TWeakObjectPtr<UWorld> MixWorld;
@@ -3846,6 +4516,8 @@ private:
     FVector2D MapDragStart = FVector2D::ZeroVector;
     FVector2D MapPanStart = FVector2D::ZeroVector;
     bool bMapDragged = false;
+    int32 MapSelectedOrder = INDEX_NONE;
+    TStrongObjectPtr<UTexture2D> FullMapTexture;
     FSlateBrush FullMapBrush;
     FSlateBrush MinimapBrush;
     TWeakObjectPtr<UWidget> MinimapPanel;
@@ -3866,6 +4538,10 @@ class FBogotaPhonePreviewModule final : public IModuleInterface
         if (!FSlateApplication::IsInitialized() || IsRunningCommandlet()) return;
         Preview = MakeShared<FPhonePreview>();
         FSlateApplication::Get().RegisterInputPreProcessor(Preview);
+#if !UE_BUILD_SHIPPING
+        if (FPhonePreview::DeliveryTestAllowed())
+            FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(Preview.ToSharedRef(), &FPhonePreview::TickDeliveryTest));
+#endif
     }
     virtual void ShutdownModule() override
     {

@@ -49,15 +49,27 @@ public:
     UFUNCTION(BlueprintCallable, Category="Bogota|Robbery")
     void PayServiceRescue();
 
+    UFUNCTION(BlueprintPure, Category="Bogota|Robbery")
+    bool IsServiceRescuePending() const;
+
+    UFUNCTION(BlueprintPure, Category="Bogota|Robbery")
+    bool IsRescueLessonActive() const;
+
     void StartPreview(const FString& Variant);
     void CancelPreview();
 
 private:
-    enum class EPhase : uint8 { Approach, Prompt, Retreat, ForcedDismount, VehicleApproach, VehicleMount, VehicleEscape };
+    enum class EPhase : uint8 { Approach, Lesson, Prompt, Ambush, Retreat, ForcedDismount, VehicleApproach, VehicleMount, VehicleEscape };
     bool SpawnEncounter(bool bRayas);
     void AdvancePrompt();
+    int32 PromptCount() const;
     bool BeginFirstRobberyLesson(APlayerController& Controller);
     bool bFirstRobberyLesson = false;
+    bool bForcedAmbush = false;
+    int32 Difficulty = 0;
+    double TimeWithoutLossFraction = 0.;
+    bool bRescueLesson = false;
+    double NextEncounterTime = 0.;
     void ReadDeveloperCode();
     FString DeveloperCode;
     double LastDeveloperKey = 0.;
@@ -111,7 +123,7 @@ private:
     bool bVehicleHadCollision = false;
 
 
-    void ObserveStreet(float DeltaTime);
+    void ObserveStreet();
     void ObservePickup(UObject* Delivery, bool bCheckedOut, bool bOutside, double Hour);
     TWeakObjectPtr<UObject> ObservedDelivery;
     TWeakObjectPtr<AActor> RobberyClock;
@@ -123,7 +135,6 @@ private:
     double LastStreetObservation = -1.;
     bool bDismountRequested = false;
     float RetreatElapsed = 0.f;
-    float ActivePlaySeconds = 0.f;
     TArray<FVector> EscapeRoute;
     TWeakObjectPtr<UPrimitiveComponent> EscapeBuilding;
     int32 EscapeInstance = INDEX_NONE;
